@@ -26,6 +26,7 @@ Detail responses must contain the requested serial before they replace cached XM
 Verified upstream detail failures use serial-specific exceptions in `data/known_detail_failures.yaml`.
 Each exception matches a recorded error and has an expiration date.
 The collector counts these failures as `known_failures` and retries them on each fetch.
+An HTTP 200 HTML error page whose SHA-256 matches an unexpired entry for that serial ends the current request immediately. A later transient 404 can otherwise hide the verified response. Unrecognized pages and HTTP errors still follow the normal retry policy.
 It does not cache no-result XML or mark the serial as processed.
 Unknown serials, changed errors, and expired exceptions still stop a full fetch.
 An exception cannot bypass the required detail for a listed current rule.

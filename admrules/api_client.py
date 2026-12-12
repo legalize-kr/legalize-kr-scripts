@@ -8,7 +8,7 @@ import requests
 from core.http import make_request
 from core.throttle import Throttle
 
-from . import cache
+from . import cache, detail_failure_allowlist
 from .config import (
     BACKOFF_BASE_SECONDS,
     LAW_API_BASE,
@@ -31,6 +31,11 @@ class NoResultError(SourceChanged):
 
 
 def _request(url: str, params: dict) -> requests.Response:
+    def known_detail_page(error: requests.RequestException) -> bool:
+        # Preserve a verified error page before a later transport error masks it.
+        return (error.response is not None and error.response.status_code == 200
+                and detail_failure_allowlist.is_accepted(params.get("ID"), error))
+
     return make_request(
         url,
         params,
@@ -38,6 +43,7 @@ def _request(url: str, params: dict) -> requests.Response:
         api_key=LAW_API_KEY,
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
+        non_retry_error=known_detail_page,
     )
 
 

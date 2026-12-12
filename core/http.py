@@ -23,6 +23,7 @@ def make_request(
     max_retries: int = 3,
     backoff_base: float = 2.0,
     non_retry_statuses: Collection[int] = (),
+    non_retry_error: Callable[[requests.RequestException], bool] | None = None,
     on_attempt: Callable[[], None] | None = None,
     timeout: float = 30,
 ) -> requests.Response:
@@ -54,7 +55,7 @@ def make_request(
             return resp
         except requests.RequestException as e:
             status = e.response.status_code if e.response is not None else None
-            if status in non_retry_statuses:
+            if status in non_retry_statuses or (non_retry_error is not None and non_retry_error(e)):
                 raise
             if attempt == max_retries:
                 raise

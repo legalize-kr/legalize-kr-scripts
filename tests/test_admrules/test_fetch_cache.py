@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import responses as responses_lib
 
 import admrules.detail_failure_allowlist as detail_failure_allowlist
 from admrules import fetch_cache
@@ -63,6 +64,47 @@ def test_unverified_no_result_remains_an_error(verified_no_result):
 
     assert counter.snapshot() == (0, 0, 1)
     assert fetch_cache.checkpoint.get_processed_serials() == set()
+
+
+@pytest.mark.parametrize("case", ["verified", "changed", "expired", "other_serial", "http_error"])
+@responses_lib.activate
+def test_detail_retries_respect_only_verified_html(tmp_path, monkeypatch, case):
+    from admrules import api_client
+
+    page = b"<html>unavailable document</html>"
+    digest = hashlib.sha256(page).hexdigest()
+    entry = {"reason": "upstream_html_error_page", "expected_error": [f"sha256={digest}"],
+             "expires_on": "2000-01-01" if case == "expired" else "2099-01-01"}
+    monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {"1": entry})
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
+    monkeypatch.setattr(api_client, "LAW_API_KEY", "test")
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
+    url = f"{api_client.LAW_API_BASE}/lawService.do"
+    serial = "2" if case == "other_serial" else "1"
+    responses_lib.add(responses_lib.GET, url, status=404 if case == "http_error" else 200,
+                      body=b"<html>maintenance</html>" if case == "changed" else page)
+    # A transient 404 on a later attempt used to mask the recognized page.
+    responses_lib.add(responses_lib.GET, url, status=404)
+    counter = Counter()
+    fetch_cache._fetch_detail_task(serial, counter)
+    assert fetch_cache.cache.get_detail(serial) is None
+    assert fetch_cache.checkpoint.get_processed_serials() == set()
+    if case == "verified":
+        assert len(responses_lib.calls) == 1
+        assert counter.snapshot_all()["known_failures"] == 1 and counter.snapshot()[2] == 0
+    else:
+        assert len(responses_lib.calls) == 2
+        assert counter.snapshot()[2] == 1
+    responses_lib.reset()
+    recovered = f"<AdmRulService><ID>{serial}</ID></AdmRulService>".encode()
+    responses_lib.add(responses_lib.GET, url, body=recovered)
+    fetch_cache._fetch_detail_task(serial, counter)
+    assert fetch_cache.cache.get_detail(serial) == recovered
+    assert fetch_cache.checkpoint.get_processed_serials() == {serial}
 
 
 @pytest.mark.parametrize("listed_current", [False, True])
