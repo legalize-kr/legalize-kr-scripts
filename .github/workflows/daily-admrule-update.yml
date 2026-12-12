@@ -27,7 +27,7 @@ env:
 jobs:
   update:
     runs-on: self-hosted
-    timeout-minutes: 180
+    timeout-minutes: 360
 
     steps:
       - name: Checkout administrative rules repo
@@ -67,6 +67,7 @@ jobs:
           git config user.email "bot@legalize.kr"
 
       - name: Update history and check that it reproduces the current administrative rules
+        id: update
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -76,7 +77,9 @@ jobs:
           if [ -n "$LIMIT" ]; then
             python -m admrules.update --repo "$ADMRULE_KR_REPO" --limit "$LIMIT" --days 14 --commit
           else
-            python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit
+            review_dir="$(mktemp -d "$RUNNER_TEMP/admrule.XXXXXXXX")"
+            echo "REVIEW_DIR=$review_dir" >> "$GITHUB_ENV"
+            python -m admrules.update --repo "$ADMRULE_KR_REPO" --days 14 --commit --review-dir "$review_dir"
           fi
 
       - name: Validate files and current source coverage
@@ -85,16 +88,32 @@ jobs:
           LIMIT: ${{ inputs.limit }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
-          if [ -n "$LIMIT" ]; then
+          if [ "${{ steps.update.outputs.review }}" = candidate ]; then
+            python -m admrules.validate "$REVIEW_DIR/candidate" --snapshot "$LEGALIZE_CACHE_DIR/admrule/current_snapshot.json"
+          elif [ -n "$LIMIT" ] || [ "${{ steps.update.outputs.review }}" = pending ]; then
             python -m admrules.validate "$ADMRULE_KR_REPO"
           else
             python -m admrules.validate "$ADMRULE_KR_REPO" --snapshot "$LEGALIZE_CACHE_DIR/admrule/current_snapshot.json"
           fi
 
+      - name: Upload withheld publication and weekend candidate
+        if: ${{ steps.update.outputs.review != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: admrule-${{ steps.update.outputs.review }}
+          path: ${{ env.REVIEW_DIR }}/review
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Push changes
         if: ${{ inputs.limit == '' }}
         working-directory: ${{ env.ADMRULE_KR_REPO }}
         run: |
+          if [ -n "${{ steps.update.outputs.review }}" ]; then
+            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+            echo "Publication withheld for review"
+            exit 0
+          fi
           if [ -n "$(git log origin/main..HEAD --oneline)" ]; then
             for attempt in 1 2 3; do
               git push && exit 0

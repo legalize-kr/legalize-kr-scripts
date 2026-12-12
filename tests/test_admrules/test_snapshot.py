@@ -686,3 +686,171 @@ def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monke
     assert converter.has_current_content(fresh)
     assert validate_frontmatter(path) == []
     assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+def test_weekend_preserves_issued_blobs_backfills_and_projects_once(tmp_path, monkeypatch):
+    from admrules.weekend import build_candidate
+
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    published = tmp_path / "published"
+    init_repo(published)
+    git(published, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("2", detail("2"))
+    selection = snapshot.write_current_snapshot([source_row("2")], history_entries=[])
+    cache.put_detail("3", detail("3", issue="20250101", status="N"))
+    assert import_from_cache(published, commit=True)["committed"] == 2
+    snapshot.reconcile_current_snapshot(published, commit=True)
+    base = git(published, "rev-parse", "HEAD")
+    historical = git(published, "rev-parse", "HEAD~2^{tree}")
+    cache.put_detail("2", detail("2", name="정정된 규정"))
+    cache.put_detail("1", detail("1", issue="20230101"))
+    cache.put_detail("4", detail("4", issue="20260101", code="200404"))
+    cache.put_detail("5", detail("5", issue="20260201", code="200404"))
+    candidate = tmp_path / "candidate"
+    report = build_candidate(published, candidate)
+    assert git(published, "rev-parse", "HEAD") == base == report["base"]
+    assert git(candidate, "rev-parse", "HEAD~4^{tree}") == historical
+    assert git(candidate, "log", "--format=%B").count("현행 트리 생성") == 1
+    assert git(candidate, "rev-list", "--count", "HEAD") == "7"
+    assert "정정된 규정" in next(candidate.rglob("본문.md")).read_text()
+    snapshot.require_current_snapshot(candidate, selection)
+    again = build_candidate(candidate, tmp_path / "rerun")
+    assert again["candidate"] == report["candidate"]
+    assert not again["new_serials"]
+
+
+def test_weekend_rejects_unclassified_history(tmp_path):
+    from admrules.weekend import read_history
+    init_repo(tmp_path)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "--allow-empty", "-m", "initial commit"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "--allow-empty", "-m", "unknown edit"], check=True)
+    with pytest.raises(RuntimeError, match="Unexpected"):
+        read_history(tmp_path)
+
+
+def test_retry_cannot_forget_previous_identity_after_refresh(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from admrules import api_client
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2").replace(b">123<", b">456<"))
+    before = snapshot.write_current_snapshot([source_row("1"), source_row("2", 행정규칙ID="456")])
+    live = detail("2", status="N").replace(b">123<", b">789<")
+    monkeypatch.setattr(api_client, "_request", lambda *args: SimpleNamespace(content=live))
+    attempt = fetch_cache.retry_source_change(snapshot.write_current_snapshot)
+    with pytest.raises(RuntimeError, match="Supplemental admrule identity mismatch"):
+        attempt([source_row("1")], history_entries=[])
+    assert snapshot.load_current_snapshot() == before
+
+
+def test_same_serial_list_correction_refreshes_even_when_tree_matches_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from admrules import api_client
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    import_from_cache(repo, commit=True)
+    corrected = detail("1", name="새 명칭")
+    monkeypatch.setattr(api_client, "_request", lambda *args: SimpleNamespace(content=corrected))
+    selection = snapshot.write_current_snapshot([source_row("1", 행정규칙명="새 명칭")], repo=repo)
+    assert cache.get_detail("1") == corrected
+    with pytest.raises(snapshot.RebuildRequired):
+        snapshot.require_current_snapshot(repo, selection)
+
+
+@pytest.mark.parametrize("start,after_fetch", [(False, False), (True, False), (True, True)])
+def test_review_only_builds_on_weekend_and_never_moves_main(tmp_path, monkeypatch, start, after_fetch):
+    import sys
+    from admrules import weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("1", detail("1"))
+    snapshot.write_current_snapshot([source_row("1")])
+    import_from_cache(repo, commit=True)
+    base = weekend.git(repo, "rev-parse", "HEAD")
+    cache.put_detail("1", detail("1", name="정정"))
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [source_row("1")])
+    monkeypatch.setattr("admrules.api_client.get_admrule_detail", lambda serial, **kw: cache.get_detail(serial))
+    checks = iter([start, after_fetch])
+    monkeypatch.setattr(weekend, "is_weekend", lambda: next(checks))
+    calls = []
+    monkeypatch.setattr(fetch_cache, "refresh", lambda **kw: calls.append(kw) or {"1"})
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setattr(sys, "argv", ["admrules.update", "--repo", str(repo), "--commit", "--review-dir", str(out)])
+    update.main()
+    report = json.loads((out / "review/report.json").read_text())
+    assert report["status"] == ("candidate" if after_fetch else "pending")
+    assert report["writes"] and report["removals"]
+    assert bool(calls) == start
+    assert (out / "review/candidate.bundle").exists() == after_fetch
+    assert (tmp_path / "outputs").read_text().strip() == f"review={report['status']}"
+    assert weekend.git(repo, "rev-parse", "HEAD") == base
+    assert not weekend.git(repo, "status", "--porcelain")
+    if after_fetch:
+        weekend.git(repo, "bundle", "verify", str(out / "review/candidate.bundle"))
+
+
+def test_korean_weekend_boundaries(monkeypatch):
+    from datetime import datetime, timezone
+    from admrules import weekend
+
+    for instant, expected in [("2026-12-11T14:59", False), ("2026-12-11T15:00", True),
+                              ("2026-12-13T14:59", True), ("2026-12-13T15:00", False)]:
+        class Clock:
+            @staticmethod
+            def now(zone):
+                return datetime.fromisoformat(instant).replace(tzinfo=timezone.utc).astimezone(zone)
+        monkeypatch.setattr(weekend, "datetime", Clock)
+        assert weekend.is_weekend() is expected
+
+
+def test_replay_keeps_case_only_renames_on_case_insensitive_hosts(tmp_path):
+    from admrules.weekend import Revision, _replay, git, read_history
+    init_repo(tmp_path)
+    git(tmp_path, "config", "core.ignorecase", "true")
+    git(tmp_path, "commit", "--allow-empty", "-m", "initial commit")
+    root = git(tmp_path, "rev-parse", "HEAD")
+    events = [
+        Revision(10800, serial, "123", f"훈령\n\n행정규칙일련번호: {serial}\n행정규칙ID: 123",
+                 f"기관/훈령/{name}/본문.md", git(tmp_path, "hash-object", "-w", "--stdin", data=serial.encode()))
+        for serial, name in [("1", "ip-desk"), ("2", "IP-DESK")]
+    ]
+    _replay(tmp_path, root, events)
+    assert read_history(tmp_path) == (root, events)
+
+
+def test_weekend_discovers_old_revision_even_if_current_tree_matches(tmp_path, monkeypatch):
+    import sys
+    from admrules import weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("2", detail("2"))
+    snapshot.write_current_snapshot([source_row("2")])
+    import_from_cache(repo, commit=True)
+    base = weekend.git(repo, "rev-parse", "HEAD")
+    cache.put_detail("1", detail("1", issue="20210101", status="N"))
+    monkeypatch.setattr(weekend, "is_weekend", lambda: True)
+    monkeypatch.setattr(fetch_cache, "refresh", lambda **kw: {"1", "2"})
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: pytest.fail("unexpected second inventory"))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    out = tmp_path / "result"
+    monkeypatch.setattr(sys, "argv", ["admrules.update", "--repo", str(repo), "--commit", "--review-dir", str(out)])
+    update.main()
+    report = json.loads((out / "review/report.json").read_text())
+    assert report["new_serials"] == ["1"]
+    assert report["changes"] == []
+    assert report["snapshot_committed"] == 0
+    assert weekend.git(repo, "rev-parse", "HEAD") == base

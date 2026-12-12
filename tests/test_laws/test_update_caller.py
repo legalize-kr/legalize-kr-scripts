@@ -237,7 +237,7 @@ def test_empty_body_in_update_quarantines_existing_markdown(tmp_path, monkeypatc
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: set())
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: False)
+    monkeypatch.setattr(update_mod, "_committed_msts", lambda: set())
 
     # Stub commit_law (no git)
     monkeypatch.setattr(update_mod, "commit_law", lambda *a, **kw: False)
@@ -294,7 +294,7 @@ def test_update_skips_existing_git_commit_before_rewriting_file(tmp_path, monkey
     monkeypatch.setattr(update_mod, "get_processed_msts", lambda: {"123"})
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: mst == "123")
+    monkeypatch.setattr(update_mod, "_committed_msts", lambda: {"123"})
 
     calls = []
 
@@ -354,7 +354,7 @@ def test_update_records_http_error_then_clears_it_after_successful_retry(
     monkeypatch.setattr(update_mod, "get_last_update", lambda: None)
     monkeypatch.setattr(update_mod, "mark_processed", lambda mst: None)
     monkeypatch.setattr(update_mod, "set_last_update", lambda d: None)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: False)
+    monkeypatch.setattr(update_mod, "_committed_msts", lambda: set())
     monkeypatch.setattr(update_mod, "commit_law", lambda *args, **kwargs: True)
 
     assert update_mod.update(days=1, dry_run=False) == 0
@@ -421,7 +421,7 @@ def test_update_backfills_older_history_discovered_from_current_law(tmp_path, mo
         }
 
     monkeypatch.setattr(update_mod, "get_law_detail", detail_stub)
-    monkeypatch.setattr(update_mod, "_commit_exists_for_mst", lambda mst: mst == "286195")
+    monkeypatch.setattr(update_mod, "_committed_msts", lambda: {"286195"})
     monkeypatch.setattr(update_mod, "law_to_markdown", lambda detail: "# 법\n\n본문")
     monkeypatch.setattr(update_mod, "reset_path_registry", lambda: None)
     monkeypatch.setattr(update_mod, "get_last_update", lambda: "2026-05-01")
@@ -639,3 +639,22 @@ def test_historical_backfill_requires_rebuild_before_writing(
         capture_output=True,
         text=True,
     ).stdout == ""
+
+
+def test_mst_index_uses_only_exact_trailers_on_head(tmp_path, monkeypatch):
+    import subprocess
+    from laws import update
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    monkeypatch.setattr(update, "KR_DIR", tmp_path / "kr")
+    assert update._committed_msts() == set()
+    git("commit", "--allow-empty", "-m", "제목 법령MST: 1\n\n법령MST: 12\n법령MST: 123\n법령MST: 77 extra")
+    git("switch", "-c", "archive")
+    git("commit", "--allow-empty", "-m", "법령MST: 999")
+    git("switch", "main")
+    assert update._committed_msts() == {"12", "123"}

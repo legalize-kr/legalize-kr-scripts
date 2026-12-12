@@ -3,6 +3,7 @@
 import argparse
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import wraps
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -10,11 +11,23 @@ from core.counter import Counter
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import cache, checkpoint, detail_failure_allowlist
-from .api_client import NoResultError, get_admrule_detail, search_admrules
+from .api_client import NoResultError, SourceChanged, get_admrule_detail, search_admrules
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .git_engine import committed_serials
 
 logger = logging.getLogger(__name__)
+
+
+def retry_source_change(operation):
+    """Discard an inconsistent selection and repeat the whole read once."""
+    @wraps(operation)
+    def run(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except SourceChanged as exc:
+            logger.warning("Source changed during collection (%s). Restarting from page one.", exc)
+            return operation(*args, **kwargs)
+    return run
 
 
 def _exit_if_errors(errors: int) -> None:
@@ -67,11 +80,11 @@ def fetch_all_current(
             page_entries = result["admrules"]
             expected_size = min(100, max(0, total - (page - 1) * 100))
             if total != expected_total or len(page_entries) != expected_size:
-                raise RuntimeError(f"Incomplete admrule list: knd={knd} page={page} total={total}")
+                raise SourceChanged(f"Incomplete admrule list: knd={knd} page={page} total={total}")
             for entry in page_entries:
                 serial = entry.get("행정규칙일련번호", "")
                 if not serial or serial in kind_seen:
-                    raise RuntimeError(f"Missing or repeated admrule serial: knd={knd} page={page}")
+                    raise SourceChanged(f"Missing or repeated admrule serial: knd={knd} page={page}")
                 kind_seen.add(serial)
                 if serial not in seen and _within_date_range(entry, "발령일자", date_range):
                     seen.add(serial)
@@ -118,6 +131,8 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
             )
             counter.inc("known_failures")
             return
+        if isinstance(e, NoResultError):
+            counter.inc("no_results")
         logger.exception("Failed admrule detail ID=%s", serial_no)
         counter.inc("errors")
 
@@ -139,6 +154,9 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
         futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials) for serial in serials]
         for future in as_completed(futures):
             future.result()
+    counts = counter.snapshot_all()
+    if counts["errors"] and counts["errors"] == counts.get("no_results"):
+        raise SourceChanged(f"Missing live details for {counts['errors']} listed revisions")
     return counter
 
 
@@ -173,14 +191,21 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if not args.skip_quota_check:
-        ensure_headroom(expected_requests=args.limit or 60000, corpus="admrules")
-    entries = fetch_all_current(knd_values=args.knd, org=args.org, max_entries=args.limit)
-    full_run = args.limit is None and args.knd is None and not args.org
+    refresh(**vars(args))
+
+
+@retry_source_change
+def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WORKERS,
+            knd: list[str] | None = None, org: str = "", limit: int | None = None,
+            skip_quota_check: bool = False) -> set[str]:
+    if not skip_quota_check:
+        ensure_headroom(expected_requests=limit or 60000, corpus="admrules")
+    entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit)
+    full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
     if full_run and (not entries or not current):
         raise RuntimeError("Empty full administrative rule list; cache remains unchanged")
-    counter = fetch_details(entries + current, workers=args.workers, limit=args.limit, refresh_current=full_run)
+    counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     logger.info(
@@ -196,10 +221,11 @@ def main() -> None:
     if full_run:
         from .snapshot import write_current_snapshot
 
-        if args.published_repo is not None:
-            recover_published_details(args.published_repo, entries + current)
-        write_current_snapshot(current, history_entries=entries, repo=args.published_repo, workers=args.workers)
+        if published_repo is not None:
+            recover_published_details(published_repo, entries + current)
+        write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers)
         prune_stale_cache(entries + current)
+    return {row["행정규칙일련번호"] for row in entries + current}
 
 
 if __name__ == "__main__":

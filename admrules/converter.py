@@ -324,8 +324,10 @@ def is_repeal_revision(metadata: dict) -> bool:
     return str(metadata.get("제개정구분", "")).strip() in {"폐지", "타법폐지"}
 
 
-def reset_path_registry() -> None:
+def reset_path_registry(owners: dict[str, str] | None = None) -> None:
     _assigned_paths.clear()
+    if owners:
+        _assigned_paths.update(owners)
 
 
 def get_admrule_path(metadata: dict) -> str:

@@ -328,3 +328,23 @@ def test_failed_details_never_prune_or_publish_snapshot(monkeypatch):
     monkeypatch.setattr(snapshot, "write_current_snapshot", forbidden)
     with pytest.raises(SystemExit):
         fetch_cache.main()
+
+
+def test_source_change_restarts_from_first_page_before_pruning(tmp_path, monkeypatch):
+    calls = []
+    first = [{"행정규칙일련번호": str(i)} for i in range(100)]
+    responses = iter([(101, first), (102, []), (1, [{"행정규칙일련번호": "999"}])])
+
+    def search(page, **kwargs):
+        calls.append(page)
+        total, rows = next(responses)
+        return {"totalCnt": total, "admrules": rows}
+
+    monkeypatch.setattr(fetch_cache, "search_admrules", search)
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check", "--limit", "200"])
+    details = []
+    monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, **kw: details.extend(entries) or Counter())
+    fetch_cache.main()
+    assert calls == [1, 2, 1]
+    assert details == [{"행정규칙일련번호": "999"}]

@@ -91,13 +91,23 @@ They refresh a selected cached detail if its `현행여부` remains `N`.
 If a selected ID differs from its cached detail, the pipeline refreshes that detail.
 If the refreshed ID still differs, the pipeline stops before it saves the selection.
 Before publication, daily updates compare each selected cached document with the published document.
-If the text differs or the document is missing, they fetch the selected detail again, including cached `Y` records.
+If the text differs, the document is missing or the list shows changed issue metadata, they fetch the selected detail again, including cached `Y` records.
+The daily and full collectors restart from page one once if pagination changes, a current detail disappears or two observations conflict. Persistent inconsistencies stop the run. The previous selection supplies the original ID even if an attempted refresh has already changed its XML.
 A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
 If a historical backfill, activation, withdrawal, or correction requires a different tree, the daily update reports `rebuild required`.
-Validate and compare a fresh compiler output before replacing the published repository.
+The Actions job passes `--review-dir` with a fresh directory and explicitly withholds publication on this condition.
+On weekdays it uploads the reason, affected paths and source selection in `admrule-pending`.
+On Saturday and Sunday in Asia/Seoul it checks the full inventory instead of the 14-day window, so it can also detect late historical filings.
+If publication is withheld, it rechecks the day and builds a separate clone only while it is still the weekend.
+The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
+This preserves the original text of a serial even after a correction to its XML.
+Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.
+The `admrule-candidate` artifact holds a report and a Git bundle based on the recorded publication SHA.
+Verify the bundle against that base and inspect `refs/heads/rebuilt` in a separate checkout. Review every removal and listed serial without XML.
+Replacing main requires separate approval and a preservation branch at the verified old HEAD. Neither review outcome pushes a branch.
 Partial workflow probes cannot push and do not apply the global selection.
 Import deduplication reads the current branch history. An archive branch does not suppress a missing revision in `main`.
 

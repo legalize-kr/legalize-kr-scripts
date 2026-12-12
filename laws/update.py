@@ -12,6 +12,7 @@ Usage (from legalize-pipeline root):
 
 import argparse
 import logging
+import re
 import subprocess
 from datetime import datetime, timedelta
 
@@ -31,7 +32,6 @@ from .converter import (
 )
 from .failures import clear_failed
 from .git_engine import commit_law
-from core.git_engine import commit_exists
 from .import_laws import RebuildRequired, build_commit_msg, require_monotonic_revision
 
 logger = logging.getLogger(__name__)
@@ -163,8 +163,15 @@ def _resolve_write_path_for_law(
     return current_path, [existing_path]
 
 
-def _commit_exists_for_mst(mst: str) -> bool:
-    return commit_exists(KR_DIR.parent, f"법령MST: {mst}")
+def _committed_msts() -> set[str]:
+    """Read the publication branch once, ignoring archives and partial matches."""
+    git = ["git", "-C", str(KR_DIR.parent)]
+    head = subprocess.run([*git, "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True)
+    if head.returncode == 1:
+        return set()
+    head.check_returncode()
+    log = subprocess.check_output([*git, "log", "HEAD", "--format=%B"], text=True)
+    return set(re.findall(r"^법령MST: ([0-9]+)$", log, re.MULTILINE))
 
 
 def _append_missing_cache_history_msts(
@@ -237,6 +244,14 @@ def update(
             )
         page += 1
 
+    published = None
+
+    def committed_msts():
+        nonlocal published
+        if published is None:
+            published = _committed_msts()
+        return published
+
     # lsHistory augmentation: lawSearch.do omits 타법개정 MSTs (whose 제개정구분 is
     # empty on the server), so for each law surfaced by the search, refresh its
     # amendment history from lsHistory and pick up any sibling MSTs that fall in
@@ -273,7 +288,7 @@ def update(
                 backfill_missing = (
                     backfill_discovered_history
                     and not in_window
-                    and not _commit_exists_for_mst(mst)
+                    and mst not in committed_msts()
                 )
                 if not in_window and not backfill_missing:
                     continue
@@ -330,8 +345,8 @@ def update(
         try:
             # A matching MST commit is immutable. Check before resolving paths or
             # rewriting Markdown so duplicate search results cannot leave dirty,
-            # uncommitted files behind when commit_law's defensive dedup skips.
-            if not dry_run and _commit_exists_for_mst(mst):
+            # uncommitted files behind.
+            if not dry_run and mst in committed_msts():
                 clear_failed(mst)
                 logger.info(
                     "  [%s/%s] Commit already exists for MST=%s, skipping",
@@ -384,10 +399,11 @@ def update(
                 commit_msg,
                 prom_date,
                 mst,
-                skip_dedup=False,
+                skip_dedup=True,
                 extra_paths=extra_commit_paths,
             )
             if result:
+                committed_msts().add(mst)
                 clear_failed(mst)
                 mark_processed(mst)
                 committed += 1

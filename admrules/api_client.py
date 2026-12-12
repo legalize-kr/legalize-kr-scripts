@@ -22,7 +22,11 @@ logger = logging.getLogger(__name__)
 _throttle = Throttle(REQUEST_DELAY_SECONDS)
 
 
-class NoResultError(RuntimeError):
+class SourceChanged(RuntimeError):
+    """List and detail observations may span two source versions."""
+
+
+class NoResultError(SourceChanged):
     """Raised when the detail endpoint explicitly reports no matching rule."""
 
 
