@@ -11,6 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from core.atomic_io import atomic_write_text
+from core.quota_budget import record_requests
 
 from . import cache
 from .api_client import SourceChanged
@@ -20,7 +21,8 @@ SNAPSHOT_NAME = "current_snapshot.json"
 logger = logging.getLogger(__name__)
 
 
-def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *, repo: Path | None = None, workers: int = 1) -> dict:
+def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *,
+                           repo: Path | None = None, workers: int = 1, verify_current: bool = False) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
@@ -29,7 +31,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     previous = load_current_snapshot()
     rules = {}
     selected_dates = {}
-    disagreements = set()
     changed_metadata = set()
     seen = set()
     excluded = []
@@ -88,8 +89,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
-        if metadata.get("현행여부") == "N":
-            disagreements.add(identity)
     if not rules:
         raise RuntimeError("Empty current admrule selection")
 
@@ -150,8 +149,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
                               "reason": "older_current_list_revision"})
             logger.warning("Current list selects older admrule %s/%s; live detail confirms %s",
                            identity, listed_serial, rules[identity])
-    for identity in sorted(disagreements - later.keys()):
-        conflicts.append({"id": identity, "serial": rules[identity], "reason": "current_list_detail_disagreement"})
 
     supplemental = []
     for identity, (_, serial) in sorted(latest.items()):
@@ -186,9 +183,11 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     required = set(previous.get("required_body_ids", [])) & rules.keys() if previous else set()
     refreshed = 0
     if repo is not None:
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, later.keys(), changed_metadata)
+        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, later.keys(), changed_metadata, verify_current)
     for identity, serial in rules.items():
-        raw, _ = _selected_detail(identity, serial)
+        raw, metadata = _selected_detail(identity, serial)
+        if identity not in later and metadata.get("현행여부") == "N":
+            conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
         if has_current_content(raw):
             required.add(identity)
         elif identity in required:
@@ -245,7 +244,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
 
 
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
-                             workers: int, checked: Set[str], changed_metadata: set[str]) -> int:
+                             workers: int, checked: Set[str], changed_metadata: set[str], verify_current: bool) -> int:
     from .api_client import get_admrule_detail
     from .validate import _frontmatter_and_body
 
@@ -259,7 +258,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
                 raise RuntimeError(f"Invalid published admrule: {identity}")
             if metadata.get("본문출처") in {"api-text", "parsed-from-hwp", "attachment-only"}:
                 required.add(identity)
-        if identity not in checked and (identity in changed_metadata or previous != xml_to_markdown(raw)):
+        if identity not in checked and (verify_current or identity in changed_metadata or previous != xml_to_markdown(raw)):
             changed.append((identity, serial))
 
     def refresh(item):
@@ -269,8 +268,15 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
         if identity in required and not has_current_content(raw):
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
 
+    # Reserve the batch once. Per-worker writes would race on the shared ledger.
+    if changed:
+        if verify_current:
+            record_requests(len(changed), corpus="admrules")
+        logger.info("Rechecking %s selected administrative rules against live details", len(changed))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(refresh, changed))
+        for index, _ in enumerate(pool.map(refresh, changed), 1):
+            if index % 1000 == 0:
+                logger.info("Verified %s/%s selected administrative rules", index, len(changed))
     return len(changed)
 
 

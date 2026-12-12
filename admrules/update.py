@@ -128,7 +128,7 @@ def main() -> None:
         if args.review_dir and weekend.is_weekend():
             # Use the full inventory once. A late filing outside the daily
             # window must still be considered even when the current tree agrees.
-            listed = fetch_cache.refresh(published_repo=args.repo, workers=args.workers)
+            listed = fetch_cache.refresh(published_repo=args.repo, workers=args.workers, verify_current=True)
             selection = load_current_snapshot()
             serials = sorted((listed | set(selection["rules"].values())) - _committed_serials(args.repo))
             stats = _publish_incremental(args.repo, serials, selection)

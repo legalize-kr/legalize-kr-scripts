@@ -82,6 +82,7 @@ Both implementations require a canonical `YYYY-MM-DD` observation date.
 New snapshots include `required_body_ids`, the selected IDs whose text or original document attachments must remain available.
 The pipeline retains this requirement while an ID remains selected.
 Python import and Rust compilation stop before output if these IDs provide neither text nor original document attachments.
+When the entire API body is an instruction to click the site's attachment button, only the original file links satisfy this check. A notice alongside actual provisions leaves the text intact.
 The publication validator also rejects `parsing-failed` for these IDs.
 Old snapshots without this field remain readable. Regenerate them with the pipeline before recovery.
 Rules without source text or original document attachments from the start can retain their existing notice.
@@ -101,7 +102,10 @@ If a historical backfill, activation, withdrawal, or correction requires a diffe
 The Actions job passes `--review-dir` with a fresh directory and explicitly withholds publication on this condition.
 On weekdays it uploads the reason, affected paths and source selection in `admrule-pending`.
 On Saturday and Sunday in Asia/Seoul it checks the full inventory instead of the 14-day window, so it can also detect late historical filings.
+The weekend update also verifies every selected detail against the live service even if the published document, list metadata and cached XML still agree. This catches changes to the body or attachments under an existing serial.
+It checks the request budget for uncached details and current rows after pagination. Current status disagreements reflect the refreshed detail.
 If publication is withheld, it rechecks the day and builds a separate clone only while it is still the weekend.
+The cache and publication jobs share a full checkout. Before cloning, the weekend builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
 This preserves the original text of a serial even after a correction to its XML.
 Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.

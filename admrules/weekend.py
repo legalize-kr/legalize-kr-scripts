@@ -129,6 +129,17 @@ def build_candidate(published: Path, candidate: Path) -> dict:
     if not selection or git(published, "status", "--porcelain"):
         raise RuntimeError("A verified current selection and clean published checkout are required")
     base = git(published, "rev-parse", "HEAD")
+    # A reused blobless checkout has all commit IDs but lacks the original
+    # bodies. Hydrate it while origin still points to the source repository.
+    if git(published, "rev-parse", "--is-shallow-repository") == "true":
+        raise RuntimeError("Weekend rebuild requires the complete publication history")
+    inventory = ("rev-list", "--objects", "--missing=print", "--quiet", base)
+    if git(published, *inventory):
+        print("Fetching missing publication objects for the weekend rebuild", flush=True)
+        git(published, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            "--no-auto-maintenance", "--refetch", "--no-filter", "origin", base)
+        if git(published, *inventory):
+            raise RuntimeError("Incomplete publication history after fetching missing objects")
     candidate.mkdir()
     git(published, "clone", "--no-checkout", "--single-branch", "--no-tags", ".", str(candidate.resolve()))
     if git(candidate, "rev-parse", "HEAD") != base:

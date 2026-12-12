@@ -13,6 +13,10 @@ from core.markdown import escape_accidental_markdown_links
 from .config import VALID_ADMRULE_TYPES
 
 _MAX_STEM_BYTES = 180
+_ATTACHMENT_NOTICE_RE = re.compile(
+    r'[^\n]+ 자세한 내용은 상단 메뉴 (?:["‘]첨부파일["’]|" ?<img id="\d+">\s*(?:</img>)+")'
+    r'(?: ?버튼)?을 이용하십시오\.'
+)
 _INVALID_PATH_CHARS_RE = re.compile(r"[\x00-\x1f\\/:\0\"'<>|?*]")
 _STRUCTURE_RE = re.compile(r"^제\d+(?:의\d+)?(?P<kind>편|장|절|관)(?:의\d+)?(?:\s+.+)?$")
 _ARTICLE_WITH_TITLE_RE = re.compile(
@@ -533,6 +537,9 @@ def _plain_text(root: ElementTree.Element) -> str:
         for node in root.findall(f".//{tag}"):
             if node.text and node.text.strip():
                 parts.append(normalize_nfc(node.text.strip()))
+    # A button on the source site cannot open a document in Markdown.
+    if len(parts) == 1 and _ATTACHMENT_NOTICE_RE.fullmatch(parts[0]):
+        return ""
     return escape_accidental_markdown_links("\n\n".join(parts))
 
 

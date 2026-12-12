@@ -197,14 +197,17 @@ def main() -> None:
 @retry_source_change
 def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WORKERS,
             knd: list[str] | None = None, org: str = "", limit: int | None = None,
-            skip_quota_check: bool = False) -> set[str]:
+            skip_quota_check: bool = False, verify_current: bool = False) -> set[str]:
     if not skip_quota_check:
-        ensure_headroom(expected_requests=limit or 60000, corpus="admrules")
+        ensure_headroom(expected_requests=1 if verify_current else limit or 60000, corpus="admrules")
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit)
     full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
     if full_run and (not entries or not current):
         raise RuntimeError("Empty full administrative rule list; cache remains unchanged")
+    if verify_current and not skip_quota_check:
+        missing = {row["행정규칙일련번호"] for row in entries + current} - set(cache.list_cached_serials())
+        ensure_headroom(expected_requests=len(missing) + len(current), corpus="admrules")
     counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
@@ -223,7 +226,8 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
 
         if published_repo is not None:
             recover_published_details(published_repo, entries + current)
-        write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers)
+        write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
+                               verify_current=verify_current)
         prune_stale_cache(entries + current)
     return {row["행정규칙일련번호"] for row in entries + current}
 

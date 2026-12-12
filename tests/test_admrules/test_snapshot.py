@@ -657,7 +657,12 @@ def test_required_body_is_checked_before_any_snapshot_changes(tmp_path, monkeypa
     assert any('body regression' in error for error in validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME))
 
 
-def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body", [
+    "",
+    '<![CDATA[「금융감독원 규정」의 자세한 내용은 상단 메뉴 "<img id="40425753">\n</img>"버튼을 이용하십시오.]]>',
+    "금융감독원 규정 자세한 내용은 상단 메뉴 ‘첨부파일’을 이용하십시오.",
+])
+def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monkeypatch, body):
     from admrules import api_client, converter
     from types import SimpleNamespace
     monkeypatch.setattr(cache, 'CACHE_DIR', tmp_path / 'cache')
@@ -667,7 +672,11 @@ def test_live_attachment_only_rule_preserves_original_file_links(tmp_path, monke
     repo = tmp_path / 'repo'
     init_repo(repo)
     import_from_cache(repo, commit=True)
-    fresh = old.replace('제1조 본문 1'.encode(), b'').replace(b'</AdmRulService>', '''<첨부파일>
+    notice = old.replace('제1조 본문 1'.encode(), body.encode())
+    assert not converter.has_current_content(notice)
+    with_article = notice.replace(b'</AdmRulService>', '<조문내용>제1조 목적</조문내용></AdmRulService>'.encode())
+    assert '제1조' in converter.xml_to_markdown(with_article)
+    fresh = notice.replace(b'</AdmRulService>', '''<첨부파일>
 <첨부파일명>원문.pdf</첨부파일명><첨부파일링크>http://law.go.kr/flDownload.do?flSeq=1</첨부파일링크>
 <첨부파일명>원문.hwpx</첨부파일명><첨부파일링크>/LSW/flDownload.do?flSeq=2</첨부파일링크>
 </첨부파일></AdmRulService>'''.encode())
@@ -791,6 +800,8 @@ def test_review_only_builds_on_weekend_and_never_moves_main(tmp_path, monkeypatc
     assert report["status"] == ("candidate" if after_fetch else "pending")
     assert report["writes"] and report["removals"]
     assert bool(calls) == start
+    if start:
+        assert calls[0]["verify_current"]
     assert (out / "review/candidate.bundle").exists() == after_fetch
     assert (tmp_path / "outputs").read_text().strip() == f"review={report['status']}"
     assert weekend.git(repo, "rev-parse", "HEAD") == base
@@ -854,3 +865,65 @@ def test_weekend_discovers_old_revision_even_if_current_tree_matches(tmp_path, m
     assert report["changes"] == []
     assert report["snapshot_committed"] == 0
     assert weekend.git(repo, "rev-parse", "HEAD") == base
+
+
+def test_weekend_recovers_unchecked_out_history_from_partial_clone(tmp_path, monkeypatch):
+    from admrules.weekend import build_candidate, git
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    source = tmp_path / "source"
+    init_repo(source)
+    git(source, "config", "uploadpack.allowFilter", "true")
+    git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(source, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2", issue="20250101"))
+    snapshot.write_current_snapshot([source_row("2")], history_entries=[])
+    import_from_cache(source, commit=True)
+    published = tmp_path / "published"
+    git(source, "clone", "--filter=blob:none", source.as_uri(), str(published))
+    # A subsequent checkout with fetch-depth=0 still lacks old, unmodified blobs.
+    git(published, "fetch", "--no-tags", "origin")
+    missing = ("rev-list", "--objects", "--no-object-names", "--missing=print", "HEAD")
+    assert "?" in git(published, *missing)
+    base = git(published, "rev-parse", "HEAD")
+    cache.put_detail("2", detail("2", name="정정", issue="20250101"))
+    candidate = tmp_path / "candidate"
+    report = build_candidate(published, candidate)
+    assert report["base"] == git(published, "rev-parse", "HEAD") == base
+    assert not git(published, "status", "--porcelain")
+    assert "?" not in git(candidate, *missing)
+    assert git(candidate, "rev-parse", "HEAD~2^{tree}") == git(source, "rev-parse", "HEAD~1^{tree}")
+    assert "정정" in next(candidate.rglob("본문.md")).read_text()
+
+
+def test_weekend_rechecks_current_body_even_without_changed_metadata(tmp_path, monkeypatch):
+    from admrules import api_client
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2", issue="20230101", status="N"))
+    import_from_cache(repo, commit=True)
+    corrected = detail("1", status="N").replace("본문 1".encode(), "정정된 본문".encode())
+    quota = []
+    monkeypatch.setattr(snapshot, "record_requests", lambda count, **kw: quota.append(count))
+    headroom = []
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", lambda expected_requests, **kw: headroom.append(expected_requests))
+    calls = []
+    monkeypatch.setattr(api_client, "_request", lambda url, params: calls.append(params["ID"]) or SimpleNamespace(content=corrected))
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: [source_row("1")] if kw.get("history") is False
+                        else [source_row("1"), source_row("2", 현행연혁구분="연혁")])
+    fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+    assert not calls
+    fetch_cache.refresh(published_repo=repo, workers=1, verify_current=True)
+    assert headroom == [1, 1]
+    assert quota == [1]
+    assert snapshot.load_current_snapshot()["conflicts"] == [
+        {"id": "123", "serial": "1", "reason": "current_list_detail_disagreement"}]
+    assert calls == ["1"]
+    assert cache.get_detail("1") == corrected
+    with pytest.raises(snapshot.RebuildRequired):
+        snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())

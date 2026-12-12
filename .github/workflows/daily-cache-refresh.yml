@@ -46,7 +46,6 @@ jobs:
         with:
           repository: legalize-kr/admrule-kr
           fetch-depth: 0
-          filter: blob:none
           path: LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr
 
       - name: Checkout pipeline
