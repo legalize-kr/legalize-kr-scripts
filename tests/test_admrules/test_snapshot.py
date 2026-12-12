@@ -719,14 +719,16 @@ def test_weekend_preserves_issued_blobs_backfills_and_projects_once(tmp_path, mo
     cache.put_detail("4", detail("4", issue="20260101", code="200404"))
     cache.put_detail("5", detail("5", issue="20260201", code="200404"))
     candidate = tmp_path / "candidate"
-    report = build_candidate(published, candidate)
+    listed = {"1", "4", "5"}
+    report = build_candidate(published, candidate, listed)
+    assert report["unlisted_unpublished_serials"] == []
     assert git(published, "rev-parse", "HEAD") == base == report["base"]
     assert git(candidate, "rev-parse", "HEAD~4^{tree}") == historical
     assert git(candidate, "log", "--format=%B").count("현행 트리 생성") == 1
     assert git(candidate, "rev-list", "--count", "HEAD") == "7"
     assert "정정된 규정" in next(candidate.rglob("본문.md")).read_text()
     snapshot.require_current_snapshot(candidate, selection)
-    again = build_candidate(candidate, tmp_path / "rerun")
+    again = build_candidate(candidate, tmp_path / "rerun", listed)
     assert again["candidate"] == report["candidate"]
     assert not again["new_serials"]
 
@@ -852,6 +854,10 @@ def test_weekend_discovers_old_revision_even_if_current_tree_matches(tmp_path, m
     import_from_cache(repo, commit=True)
     base = weekend.git(repo, "rev-parse", "HEAD")
     cache.put_detail("1", detail("1", issue="20210101", status="N"))
+    # A reused runner may also have a withdrawn, never-published version of
+    # the same issue. It must not change the history built from this inventory.
+    cache.put_detail("9", detail("9"))
+    cache.prune_details({"1", "2"})
     monkeypatch.setattr(weekend, "is_weekend", lambda: True)
     monkeypatch.setattr(fetch_cache, "refresh", lambda **kw: {"1", "2"})
     monkeypatch.setattr(update, "fetch_all_current", lambda **kw: pytest.fail("unexpected second inventory"))
@@ -862,6 +868,9 @@ def test_weekend_discovers_old_revision_even_if_current_tree_matches(tmp_path, m
     update.main()
     report = json.loads((out / "review/report.json").read_text())
     assert report["new_serials"] == ["1"]
+    assert report["unlisted_unpublished_serials"] == ["9"]
+    assert cache.get_detail("9") == detail("9")
+    assert weekend.git(out / "candidate", "rev-list", "--count", "HEAD") == "3"
     assert report["changes"] == []
     assert report["snapshot_committed"] == 0
     assert weekend.git(repo, "rev-parse", "HEAD") == base
@@ -889,7 +898,7 @@ def test_weekend_recovers_unchecked_out_history_from_partial_clone(tmp_path, mon
     base = git(published, "rev-parse", "HEAD")
     cache.put_detail("2", detail("2", name="정정", issue="20250101"))
     candidate = tmp_path / "candidate"
-    report = build_candidate(published, candidate)
+    report = build_candidate(published, candidate, {"2"})
     assert report["base"] == git(published, "rev-parse", "HEAD") == base
     assert not git(published, "status", "--porcelain")
     assert "?" not in git(candidate, *missing)

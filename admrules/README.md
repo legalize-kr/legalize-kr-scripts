@@ -107,6 +107,7 @@ It checks the request budget for uncached details and current rows after paginat
 If publication is withheld, it rechecks the day and builds a separate clone only while it is still the weekend.
 The cache and publication jobs share a full checkout. Before cloning, the weekend builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
+Only serials in the latest inventory or independently verified current selection can enter the published history for the first time. The review lists cached serials outside both sets and the published history in `unlisted_unpublished_serials`. These XML files remain available for offline archival builds. Previously published revisions remain in the candidate even if the source withdraws them.
 This preserves the original text of a serial even after a correction to its XML.
 Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.
 The `admrule-candidate` artifact holds a report and a Git bundle based on the recorded publication SHA.

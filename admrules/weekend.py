@@ -76,14 +76,14 @@ def read_history(repo: Path) -> tuple[str, list[Revision]]:
     return root, events
 
 
-def _new_revisions(repo: Path, published: list[Revision]) -> list[Revision]:
+def _new_revisions(repo: Path, published: list[Revision], serials: set[str]) -> list[Revision]:
     owners = {}
     for event in published:
         if event.path and owners.setdefault(event.path, event.identity) != event.identity:
             raise RuntimeError(f"Conflicting historical path ownership: {event.path}")
     reset_path_registry(owners)
     new = []
-    for serial in sorted(set(cache.list_cached_serials()) - {event.serial for event in published}):
+    for serial in sorted(serials):
         raw = cache.get_detail(serial)
         meta = metadata_from_raw(raw)
         if not serial.isascii() or not serial.isdecimal() or meta["행정규칙일련번호"] != serial or not meta["행정규칙ID"]:
@@ -123,7 +123,7 @@ def _replay(repo: Path, root: str, events: list[Revision]) -> None:
     git(repo, "switch", "rebuilt")
 
 
-def build_candidate(published: Path, candidate: Path) -> dict:
+def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
     """Only operate on a fresh private clone. Never update publication refs."""
     selection = snapshot.load_current_snapshot()
     if not selection or git(published, "status", "--porcelain"):
@@ -146,7 +146,12 @@ def build_candidate(published: Path, candidate: Path) -> dict:
         raise RuntimeError("Publication changed while cloning")
     git(candidate, "branch", "-m", "published")
     root, existing = read_history(candidate)
-    new = _new_revisions(candidate, existing)
+    # Reuse every published event. Admit new events from the same inventory as
+    # the incremental trial, independent of a runner's withdrawn XML archive.
+    cached = set(cache.list_cached_serials())
+    unpublished = cached - {event.serial for event in existing}
+    eligible = listed | set(selection["rules"].values())
+    new = _new_revisions(candidate, existing, unpublished & eligible)
     events = sorted(existing + new, key=lambda e: (e.timestamp, int(e.serial)))
     if not set(selection["rules"].values()).issubset({event.serial for event in events}):
         raise RuntimeError("Current selection contains an unrecorded revision")
@@ -170,6 +175,8 @@ def build_candidate(published: Path, candidate: Path) -> dict:
         reason = "path_changed" if identity in selection["rules"] else excluded.get(identity, "absent_from_current_selection")
         removed.append({"path": path, "id": identity, "serial": previous["행정규칙일련번호"], "reason": reason})
     return {"base": base, "candidate": git(candidate, "rev-parse", "HEAD"), "revisions": len(events),
+            "listed_without_xml": sorted(listed - cached),
+            "unlisted_unpublished_serials": sorted(unpublished - eligible),
             "new_serials": [event.serial for event in new], "changes": diff.splitlines(), "removed": removed, **stats}
 
 
@@ -187,8 +194,7 @@ def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequi
     status = "pending"
     if listed is not None and is_weekend():  # Collection may have crossed midnight on Sunday.
         candidate = directory / "candidate"
-        report.update(build_candidate(published, candidate))
-        report["listed_without_xml"] = sorted(listed - set(cache.list_cached_serials()))
+        report.update(build_candidate(published, candidate, listed))
         bundle = str((artifacts / "candidate.bundle").resolve())
         git(candidate, "bundle", "create", bundle, "refs/heads/rebuilt", f"^{base}")
         git(candidate, "bundle", "verify", bundle)
