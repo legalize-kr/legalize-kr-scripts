@@ -105,6 +105,7 @@ On weekdays it uploads the reason, affected paths and source selection in `admru
 On Saturday and Sunday in Asia/Seoul it checks the full inventory instead of the 14-day window, so it can also detect late historical filings.
 The weekend update also verifies every selected detail against the live service even if the published document, list metadata and cached XML still agree. This catches changes to the body or attachments under an existing serial.
 It checks the request budget for uncached details and current rows after pagination. Current status disagreements reflect the refreshed detail.
+The administrative rule and cache refresh workflows use the same daily ledger and 300,000-request budget. Both reserve 30% headroom. This is an operational limit, not a published service quota.
 If publication is withheld, it rechecks the day and builds a separate clone only while it is still the weekend.
 The cache and publication jobs share a full checkout. Before cloning, the weekend builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.

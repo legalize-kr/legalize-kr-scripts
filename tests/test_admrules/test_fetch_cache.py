@@ -4,15 +4,36 @@ import hashlib
 import json
 import sys
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import responses as responses_lib
+import yaml
 
 import admrules.detail_failure_allowlist as detail_failure_allowlist
 from admrules import fetch_cache
+from core import quota_budget
 from core.counter import Counter
+
+
+def test_weekend_update_uses_the_shared_cache_budget(tmp_path):
+    def workflow_env(name):
+        path = Path(f".github/workflows/daily-{name}.yml")
+        return yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["env"]
+
+    cache_env = workflow_env("cache-refresh")
+    update_env = workflow_env("admrule-update")
+    assert update_env["LEGALIZE_CACHE_DIR"] == cache_env["LEGALIZE_CACHE_DIR"]
+    budget = int(update_env["LAW_API_DAILY_BUDGET"])
+    assert budget == int(cache_env["LAW_API_DAILY_BUDGET"])
+    ledger = tmp_path / "quota.json"
+    quota_budget.record_requests(59_710, corpus="ordinances", path=ledger)
+    quota_budget.ensure_headroom(expected_requests=24_398, corpus="admrules", daily_budget=budget, path=ledger)
+    remaining = int(budget * 0.70) - 59_710
+    with pytest.raises(RuntimeError, match="quota guardrail"):
+        quota_budget.ensure_headroom(expected_requests=remaining + 1, corpus="admrules", daily_budget=budget, path=ledger)
 
 
 @pytest.fixture
