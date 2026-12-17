@@ -91,13 +91,13 @@ jobs:
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           if [ "${{ steps.update.outputs.review }}" = candidate ]; then
             python -m admrules.validate "$REVIEW_DIR/candidate" --snapshot "$LEGALIZE_CACHE_DIR/admrule/current_snapshot.json"
-          elif [ -n "$LIMIT" ] || [ "${{ steps.update.outputs.review }}" = pending ]; then
+          elif [ -n "$LIMIT" ]; then
             python -m admrules.validate "$ADMRULE_KR_REPO"
           else
             python -m admrules.validate "$ADMRULE_KR_REPO" --snapshot "$LEGALIZE_CACHE_DIR/admrule/current_snapshot.json"
           fi
 
-      - name: Upload withheld publication and weekend candidate
+      - name: Upload verified rebuild candidate for review
         if: ${{ steps.update.outputs.review != '' }}
         uses: actions/upload-artifact@v7
         with:

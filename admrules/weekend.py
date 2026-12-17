@@ -132,10 +132,10 @@ def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
     # A reused blobless checkout has all commit IDs but lacks the original
     # bodies. Hydrate it while origin still points to the source repository.
     if git(published, "rev-parse", "--is-shallow-repository") == "true":
-        raise RuntimeError("Weekend rebuild requires the complete publication history")
+        raise RuntimeError("Rebuild requires the complete publication history")
     inventory = ("rev-list", "--objects", "--missing=print", "--quiet", base)
     if git(published, *inventory):
-        print("Fetching missing publication objects for the weekend rebuild", flush=True)
+        print("Fetching missing publication objects for the rebuild", flush=True)
         git(published, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             "--no-auto-maintenance", "--refetch", "--no-filter", "origin", base)
         if git(published, *inventory):
@@ -184,37 +184,31 @@ def is_weekend() -> bool:
     return datetime.now(ZoneInfo("Asia/Seoul")).weekday() >= 5
 
 
-def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequired, listed: set[str] | None) -> None:
+def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequired, listed: set[str]) -> None:
     base = git(published, "rev-parse", "HEAD")
     if git(published, "status", "--porcelain"):
         raise RuntimeError("Withheld update left a dirty publication checkout")
     artifacts = directory / "review"
     artifacts.mkdir(parents=True)
     report = {"base": base, "reason": str(reason), "writes": reason.writes, "removals": reason.removals}
-    status = "pending"
-    if listed is not None and is_weekend():  # Collection may have crossed midnight on Sunday.
-        candidate = directory / "candidate"
-        report.update(build_candidate(published, candidate, listed))
-        bundle = str((artifacts / "candidate.bundle").resolve())
-        git(candidate, "bundle", "create", bundle, "refs/heads/rebuilt", f"^{base}")
-        git(candidate, "bundle", "verify", bundle)
-        status = "candidate"
+    candidate = directory / "candidate"
+    report.update(build_candidate(published, candidate, listed))
+    bundle = str((artifacts / "candidate.bundle").resolve())
+    git(candidate, "bundle", "create", bundle, "refs/heads/rebuilt", f"^{base}")
+    git(candidate, "bundle", "verify", bundle)
     if report["base"] != base or git(published, "rev-parse", "HEAD") != base:
         raise RuntimeError("Publication changed while staging review")
-    report["status"] = status
+    report["status"] = "candidate"
     report["selection"] = snapshot.load_current_snapshot()
     (artifacts / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    print(f"::warning::Publication withheld ({status}). Inspect the administrative rule review artifact.")
+    print("::warning::Publication withheld (candidate). Inspect the administrative rule review artifact.")
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"review={status}", file=output)
+            print("review=candidate", file=output)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             print(f"### Administrative rule publication withheld\n\nBase `{base}`\n", file=summary)
             print(f"Daily comparison recorded {len(reason.writes)} writes and {len(reason.removals)} removals. "
                   "See report.json for the reason and affected paths.\n", file=summary)
-            if status == "candidate":
-                print(f"Candidate `{report['candidate']}` has {report['revisions']} revisions. "
-                      "Publication requires separate review and approval.", file=summary)
-            else:
-                print("Waiting for a Saturday or Sunday run in Asia/Seoul.", file=summary)
+            print(f"Candidate `{report['candidate']}` has {report['revisions']} revisions. "
+                  "Publication requires separate review and approval.", file=summary)

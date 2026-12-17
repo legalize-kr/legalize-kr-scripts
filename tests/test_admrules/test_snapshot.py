@@ -125,6 +125,8 @@ def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path,
     ("multiple_live_current", None),
     ("unknown_live_status", None),
     ("no_live_current", None),
+    ("noncurrent_and_withdrawn", None),
+    ("listed_repeal", None),
 ])
 def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario, expected):
     from types import SimpleNamespace
@@ -150,19 +152,29 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     before_manifest = manifest.read_bytes()
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     history = [source_row("2", 발령일자="20240201", 시행일자="20240201")]
-    if scenario in {"outside_lookback", "withdrawn"}:
+    if scenario == "noncurrent_and_withdrawn":
+        history.append(source_row("3", 발령일자="20240301", 현행연혁구분="연혁"))
+        cache.put_detail("3", detail("3", issue="20240301"))
+    if scenario in {"outside_lookback", "withdrawn", "listed_repeal"}:
         history = []
     if scenario == "future_effective":
         history = [source_row("2", 발령일자="20240201", 시행일자="20990101", 현행연혁구분="연혁")]
 
+    if expected == "2" or scenario in {"no_live_current", "noncurrent_and_withdrawn"}:
+        older = detail("1", status="N")
+    if scenario == "listed_repeal":
+        older = detail("1", status="N", amendment="폐지", code="200404")
     responses = {
-        "1": detail("1", status="N") if expected == "2" or scenario == "no_live_current" else older,
+        "1": older,
         "2": {
             "withdrawn": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
+            "listed_repeal": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
             "unknown_live_status": detail("2", issue="20240201", effective="20240201", status=""),
             "newer_noncurrent": detail("2", issue="20240201", effective="20240201", status="N"),
             "no_live_current": detail("2", issue="20240201", effective="20240201", status="N"),
+            "noncurrent_and_withdrawn": detail("2", issue="20240201", effective="20240201", status="N"),
         }.get(scenario, newer),
+        "3": "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
     }
     requests = []
 
@@ -209,6 +221,58 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
         assert cache.get_detail("2") == newer
         update.run(repo=repo, workers=1, commit=True)
         assert snapshot.load_current_snapshot()["excluded"] == selection["excluded"]
+
+
+@pytest.mark.parametrize("entrypoint", ["update", "fetch_cache"])
+def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monkeypatch, entrypoint):
+    """Replay the 58424 source transition observed on December 16 and 17."""
+    from types import SimpleNamespace
+
+    from admrules import api_client, checkpoint, weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    listed, withdrawn, replacement = "2100000281328", "2100000289334", "2100000289642"
+    cache.put_detail(listed, detail(listed, issue="20260608"))
+    issued = detail(withdrawn, issue="20261207")
+    cache.put_detail(withdrawn, issued)
+    snapshot.write_current_snapshot([source_row(withdrawn)], history_entries=[])
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    assert import_from_cache(repo, commit=True)["committed"] == 2
+    base = weekend.git(repo, "rev-parse", "HEAD")
+    responses = {
+        listed: detail(listed, issue="20260608", status="N"),
+        withdrawn: "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
+        replacement: detail(replacement, issue="20261207"),
+    }
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=responses[params["ID"]]))
+    rows = [source_row(listed)]
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
+
+    if entrypoint == "update":
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, workers=1, commit=True)
+    else:
+        fetch_cache.refresh(published_repo=repo, workers=1)
+        assert (cache.CACHE_DIR / "retired" / f"{withdrawn}.xml").read_bytes() == issued
+    selection = snapshot.load_current_snapshot()
+    assert selection["rules"] == {"123": listed}
+    assert selection["conflicts"] == [{"id": "123", "serial": listed, "reason": "current_list_detail_disagreement"}]
+    assert selection["excluded"] == [{"id": "123", "serial": withdrawn, "reason": "live_detail_no_result"}]
+    assert cache.get_detail(listed) == responses[listed]
+    assert cache.get_detail(withdrawn) == issued
+    assert weekend.git(repo, "rev-parse", "HEAD") == base
+    assert not weekend.git(repo, "status", "--porcelain")
+
+    rows[:] = [source_row(replacement)]
+    update.run(repo=repo, workers=1, commit=True)
+    assert snapshot.load_current_snapshot()["rules"] == {"123": replacement}
+    assert snapshot.load_current_snapshot()["conflicts"] == []
+    assert weekend.git(repo, "rev-parse", "HEAD^") == base
+    assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
 
 
 def test_missing_detail_does_not_replace_snapshot_or_modify_repo(tmp_path, monkeypatch):
@@ -773,8 +837,8 @@ def test_same_serial_list_correction_refreshes_even_when_tree_matches_cache(tmp_
         snapshot.require_current_snapshot(repo, selection)
 
 
-@pytest.mark.parametrize("start,after_fetch", [(False, False), (True, False), (True, True)])
-def test_review_only_builds_on_weekend_and_never_moves_main(tmp_path, monkeypatch, start, after_fetch):
+@pytest.mark.parametrize("weekend_run", [False, True])
+def test_review_uses_verified_inventory_and_never_moves_main(tmp_path, monkeypatch, weekend_run):
     import sys
     from admrules import weekend
 
@@ -789,27 +853,54 @@ def test_review_only_builds_on_weekend_and_never_moves_main(tmp_path, monkeypatc
     cache.put_detail("1", detail("1", name="정정"))
     monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [source_row("1")])
     monkeypatch.setattr("admrules.api_client.get_admrule_detail", lambda serial, **kw: cache.get_detail(serial))
-    checks = iter([start, after_fetch])
-    monkeypatch.setattr(weekend, "is_weekend", lambda: next(checks))
+    monkeypatch.setattr(weekend, "is_weekend", lambda: weekend_run)
     calls = []
-    monkeypatch.setattr(fetch_cache, "refresh", lambda **kw: calls.append(kw) or {"1"})
+
+    def refresh(**kwargs):
+        calls.append(kwargs)
+        cache.put_detail("1", detail("1", name="원천 재확인"))
+        snapshot.write_current_snapshot([source_row("1")])
+        return {"1"}
+
+    monkeypatch.setattr(fetch_cache, "refresh", refresh)
     out = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
     monkeypatch.setattr(sys, "argv", ["admrules.update", "--repo", str(repo), "--commit", "--review-dir", str(out)])
     update.main()
     report = json.loads((out / "review/report.json").read_text())
-    assert report["status"] == ("candidate" if after_fetch else "pending")
+    assert report["status"] == "candidate"
     assert report["writes"] and report["removals"]
-    assert bool(calls) == start
-    if start:
-        assert calls[0]["verify_current"]
-    assert (out / "review/candidate.bundle").exists() == after_fetch
+    assert "원천 재확인" in report["writes"][0]
+    assert len(calls) == 1 and calls[0]["verify_current"] and calls[0]["published_repo"] == repo
+    assert (out / "review/candidate.bundle").exists()
     assert (tmp_path / "outputs").read_text().strip() == f"review={report['status']}"
     assert weekend.git(repo, "rev-parse", "HEAD") == base
     assert not weekend.git(repo, "status", "--porcelain")
-    if after_fetch:
-        weekend.git(repo, "bundle", "verify", str(out / "review/candidate.bundle"))
+    weekend.git(repo, "bundle", "verify", str(out / "review/candidate.bundle"))
+    assert validate_current_snapshot(out / "candidate", cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+def test_weekday_review_only_expands_a_rebuild_and_propagates_failed_refresh(tmp_path, monkeypatch):
+    from admrules import weekend
+
+    repo, review = tmp_path / "repo", tmp_path / "review"
+    monkeypatch.setattr(weekend, "is_weekend", lambda: False)
+    monkeypatch.setattr(update, "run", lambda **kwargs: {"committed": 1})
+
+    def failed_refresh(**kwargs):
+        raise RuntimeError("Incomplete inventory")
+
+    monkeypatch.setattr(fetch_cache, "refresh", failed_refresh)
+    assert update._run_with_review(repo, review, workers=1, days=14) == {"committed": 1}
+
+    def needs_rebuild(**kwargs):
+        raise snapshot.RebuildRequired("changed current tree")
+
+    monkeypatch.setattr(update, "run", needs_rebuild)
+    with pytest.raises(RuntimeError, match="Incomplete inventory"):
+        update._run_with_review(repo, review, workers=1, days=14)
+    assert not review.exists()
 
 
 def test_korean_weekend_boundaries(monkeypatch):

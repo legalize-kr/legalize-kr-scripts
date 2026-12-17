@@ -109,6 +109,24 @@ def run(
     return stats
 
 
+def _run_with_review(repo: Path, review_dir: Path, *, workers: int, days: int) -> dict[str, int] | None:
+    if not weekend.is_weekend():
+        try:
+            return run(repo=repo, workers=workers, commit=True, days=days)
+        except RebuildRequired as exc:
+            logger.warning("%s. Rechecking the full source inventory and current details.", exc)
+
+    # Weekends also check for late filings outside the daily window.
+    listed = fetch_cache.refresh(published_repo=repo, workers=workers, verify_current=True)
+    selection = load_current_snapshot()
+    serials = sorted((listed | set(selection["rules"].values())) - _committed_serials(repo))
+    try:
+        return _publish_incremental(repo, serials, selection)
+    except RebuildRequired as exc:
+        weekend.stage_review(repo, review_dir, exc, listed)
+        return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch and import administrative rules")
     parser.add_argument("--repo", type=Path, default=ADMRULE_REPO)
@@ -118,28 +136,21 @@ def main() -> None:
     parser.add_argument("--knd", action="append", help="행정규칙종류 code. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr org code filter")
     parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
-    parser.add_argument("--review-dir", type=Path, help="Record withheld updates and stage weekend candidates here")
+    parser.add_argument("--review-dir", type=Path, help="Recheck the full source and stage a rebuild here if needed")
     args = parser.parse_args()
     if args.review_dir and (not args.commit or args.limit is not None or args.knd or args.org):
         parser.error("--review-dir requires an unrestricted --commit run")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    listed = None
-    try:
-        if args.review_dir and weekend.is_weekend():
-            # Use the full inventory once. A late filing outside the daily
-            # window must still be considered even when the current tree agrees.
-            listed = fetch_cache.refresh(published_repo=args.repo, workers=args.workers, verify_current=True)
-            selection = load_current_snapshot()
-            serials = sorted((listed | set(selection["rules"].values())) - _committed_serials(args.repo))
-            stats = _publish_incremental(args.repo, serials, selection)
-        else:
+    if args.review_dir:
+        stats = _run_with_review(args.repo, args.review_dir, workers=args.workers, days=args.days)
+        if stats is None:
+            return
+    else:
+        try:
             stats = run(repo=args.repo, limit=args.limit, workers=args.workers, commit=args.commit,
                         knd=args.knd, org=args.org, days=args.days)
-    except RebuildRequired as exc:
-        if not args.review_dir:
+        except RebuildRequired as exc:
             raise SystemExit(str(exc)) from exc
-        weekend.stage_review(args.repo, args.review_dir, exc, listed)
-        return
     report_partial_fetch("Administrative rules", stats)
     if stats.get("errors"):
         raise SystemExit("Administrative rule import failed")

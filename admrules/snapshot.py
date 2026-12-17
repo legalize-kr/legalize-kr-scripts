@@ -143,6 +143,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         listed_serial = rules[identity]
         rules[identity] = _resolve_later_revisions(
             identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
+            single_listing=len(grouped[identity]) == 1,
         )
         if rules[identity] != listed_serial:
             conflicts.append({"id": identity, "serial": rules[identity], "listed_serial": listed_serial,
@@ -186,7 +187,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         refreshed = _refresh_changed_details(rules, repo, paths, required, workers, later.keys(), changed_metadata, verify_current)
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
-        if identity not in later and metadata.get("현행여부") == "N":
+        if metadata.get("현행여부") == "N":
             conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
         if has_current_content(raw):
             required.add(identity)
@@ -216,17 +217,19 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
 
 
 def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
-                             observed_on: date, excluded: list[dict]) -> str:
+                             observed_on: date, excluded: list[dict], *, single_listing: bool) -> str:
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
     current = []
+    unavailable = 0
     for serial in [listed, *sorted(candidates)]:
         try:
             raw = get_admrule_detail(serial, refresh=True)
         except NoResultError:
             if serial == listed:
                 raise
+            unavailable += 1
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
             logger.warning("Newer admrule %s/%s has no live detail; retaining cached history", identity, serial)
             continue
@@ -236,8 +239,16 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
         status = metadata.get("현행여부")
         if status not in {"Y", "N"}:
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
+        if serial == listed and is_repeal_revision(metadata):
+            raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: listed detail is a repeal")
         if status == "Y" and (serial == listed or _is_later_revision(metadata, selected_on, observed_on)):
             current.append(serial)
+    # Withdrawn XML on a persistent runner cannot veto the sole live listing.
+    # An available later detail marked N is still a competing observation.
+    if single_listing and not current and unavailable == len(candidates):
+        logger.warning("Using sole current listing %s/%s despite detail N; all newer details returned no result",
+                       identity, listed)
+        return listed
     if len(current) != 1:
         raise SourceChanged(f"Current admrule revision conflict: {identity}: listed={listed}, live current={current}")
     return current[0]

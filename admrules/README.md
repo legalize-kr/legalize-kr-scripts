@@ -64,6 +64,9 @@ The selection follows the API classification. It does not infer legal validity f
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.
 A newer revision that explicitly returns no result remains in cached history and is recorded in `excluded`.
+If every later candidate returns that response, the sole current listing has the same priority as it would on a fresh runner.
+Its live detail must still match the ID and serial. A live `N` is recorded as `current_list_detail_disagreement`.
+If a later detail is available but none of the competing details is current, the update stops.
 If an omitted ID's serial is now assigned to a different ID, the selection records the reassignment only when the live status agrees with the selected revision for that new ID.
 The older revision can stay current when the live details confirm that selection.
 An ambiguous result stops the update before replacing the snapshot.
@@ -101,20 +104,20 @@ The update reports the additional published-body detail checks as `snapshot_refe
 The daily update tests new revisions in a detached worktree and fast-forwards only if the resulting files match the verified selection.
 If a historical backfill, activation, withdrawal, or correction requires a different tree, the daily update reports `rebuild required`.
 The Actions job passes `--review-dir` with a fresh directory and explicitly withholds publication on this condition.
-On weekdays it uploads the reason, affected paths and source selection in `admrule-pending`.
-On Saturday and Sunday in Asia/Seoul it checks the full inventory instead of the 14-day window, so it can also detect late historical filings.
-The weekend update also verifies every selected detail against the live service even if the published document, list metadata and cached XML still agree. This catches changes to the body or attachments under an existing serial.
+On weekdays a failed incremental comparison triggers a full source check in the same run.
+On Saturday and Sunday in Asia/Seoul the job starts with that check to detect late historical filings outside the 14-day window.
+The full check reads both lists, fetches missing historical XML and verifies every selected detail against the live service even if the published document, list metadata and cached XML still agree. This catches changes to the body or attachments under an existing serial.
 It checks the request budget for uncached details and current rows after pagination. Current status disagreements reflect the refreshed detail.
 The administrative rule and cache refresh workflows use the same daily ledger and 300,000-request budget. Both reserve 30% headroom. This is an operational limit, not a published service quota.
-If publication is withheld, it rechecks the day and builds a separate clone only while it is still the weekend.
-The cache and publication jobs share a full checkout. Before cloning, the weekend builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
+The job retries incremental publication against the verified inventory. If the comparison still fails, it builds a separate candidate immediately and reports the differences from that second comparison. A failed source check stops the job before candidate creation.
+The cache and publication jobs share a full checkout. Before cloning, the builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
 Only serials in the latest inventory or independently verified current selection can enter the published history for the first time. The review lists cached serials outside both sets and the published history in `unlisted_unpublished_serials`. These XML files remain available for offline archival builds. Previously published revisions remain in the candidate even if the source withdraws them.
 This preserves the original text of a serial even after a correction to its XML.
 Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.
 The `admrule-candidate` artifact holds a report and a Git bundle based on the recorded publication SHA.
 Verify the bundle against that base and inspect `refs/heads/rebuilt` in a separate checkout. Review every removal and listed serial without XML.
-Replacing main requires separate approval and a preservation branch at the verified old HEAD. Neither review outcome pushes a branch.
+Replacing main requires separate approval and a preservation branch at the verified old HEAD. Candidate creation never pushes a branch.
 Partial workflow probes cannot push and do not apply the global selection.
 Import deduplication reads the current branch history. An archive branch does not suppress a missing revision in `main`.
 
