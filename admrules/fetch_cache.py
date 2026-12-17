@@ -5,6 +5,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
+from time import sleep
 from xml.etree import ElementTree
 
 from core.counter import Counter
@@ -18,15 +19,26 @@ from .git_engine import committed_serials
 logger = logging.getLogger(__name__)
 
 
+class _ListChanged(SourceChanged):
+    """The source returned inconsistent pages during a single list read."""
+
+
 def retry_source_change(operation):
-    """Discard an inconsistent selection and repeat the whole read once."""
+    """Discard inconsistent reads and let a changing list settle before restarting."""
     @wraps(operation)
     def run(*args, **kwargs):
-        try:
-            return operation(*args, **kwargs)
-        except SourceChanged as exc:
-            logger.warning("Source changed during collection (%s). Restarting from page one.", exc)
-            return operation(*args, **kwargs)
+        list_delays = iter((30, 90, 180))
+        detail_delays = iter((0,))
+        while True:
+            try:
+                return operation(*args, **kwargs)
+            except SourceChanged as exc:
+                delay = next(list_delays if isinstance(exc, _ListChanged) else detail_delays, None)
+                if delay is None:
+                    raise
+                logger.warning("Source changed during collection (%s). Restarting from page one in %ss.", exc, delay)
+                if delay:
+                    sleep(delay)
     return run
 
 
@@ -80,11 +92,12 @@ def fetch_all_current(
             page_entries = result["admrules"]
             expected_size = min(100, max(0, total - (page - 1) * 100))
             if total != expected_total or len(page_entries) != expected_size:
-                raise SourceChanged(f"Incomplete admrule list: knd={knd} page={page} total={total}")
+                raise _ListChanged(f"Incomplete admrule list: knd={knd} page={page} total={total} "
+                                   f"expected_total={expected_total} rows={len(page_entries)} expected_rows={expected_size}")
             for entry in page_entries:
                 serial = entry.get("행정규칙일련번호", "")
                 if not serial or serial in kind_seen:
-                    raise SourceChanged(f"Missing or repeated admrule serial: knd={knd} page={page}")
+                    raise _ListChanged(f"Missing or repeated admrule serial: knd={knd} page={page}")
                 kind_seen.add(serial)
                 if serial not in seen and _within_date_range(entry, "발령일자", date_range):
                     seen.add(serial)

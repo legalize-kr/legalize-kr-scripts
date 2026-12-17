@@ -98,7 +98,7 @@ If a selected ID differs from its cached detail, the pipeline refreshes that det
 If the refreshed ID still differs, the pipeline stops before it saves the selection.
 Before publication, daily updates compare each selected cached document with the published document.
 If the text differs, the document is missing or the list shows changed issue metadata, they fetch the selected detail again, including cached `Y` records.
-The daily and full collectors restart from page one once if pagination changes, a current detail disappears or two observations conflict. Persistent inconsistencies stop the run. The previous selection supplies the original ID even if an attempted refresh has already changed its XML.
+The daily and full collectors discard inconsistent list pages and restart from page one after 30, 90 and 180 seconds at most. They allow one separate immediate restart if a current detail disappears or two detail observations conflict. Persistent inconsistencies stop the run. The previous selection supplies the original ID even if an attempted refresh has already changed its XML.
 A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.

@@ -406,10 +406,13 @@ def test_failed_details_never_prune_or_publish_snapshot(monkeypatch):
         fetch_cache.main()
 
 
-def test_source_change_restarts_from_first_page_before_pruning(tmp_path, monkeypatch):
+def test_source_change_restarts_from_first_page_before_pruning(monkeypatch):
     calls = []
+    waits = []
     first = [{"행정규칙일련번호": str(i)} for i in range(100)]
-    responses = iter([(101, first), (102, []), (1, [{"행정규칙일련번호": "999"}])])
+    # The runner observed a new total, then the old total on the next read.
+    responses = iter([(101, first), (102, []), (102, first), (101, []),
+                      (1, [{"행정규칙일련번호": "999"}])])
 
     def search(page, **kwargs):
         calls.append(page)
@@ -417,10 +420,27 @@ def test_source_change_restarts_from_first_page_before_pruning(tmp_path, monkeyp
         return {"totalCnt": total, "admrules": rows}
 
     monkeypatch.setattr(fetch_cache, "search_admrules", search)
+    monkeypatch.setattr(fetch_cache, "sleep", waits.append)
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check", "--limit", "200"])
     details = []
     monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, **kw: details.extend(entries) or Counter())
     fetch_cache.main()
-    assert calls == [1, 2, 1]
+    assert calls == [1, 2, 1, 2, 1]
+    assert waits == [30, 90]
     assert details == [{"행정규칙일련번호": "999"}]
+
+
+def test_persistently_incomplete_pages_stop_before_detail_fetch(monkeypatch):
+    waits = []
+    monkeypatch.setattr(fetch_cache, "sleep", waits.append)
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
+    search = Mock(return_value={"totalCnt": 100, "admrules": []})
+    monkeypatch.setattr(fetch_cache, "search_admrules", search)
+    details = Mock()
+    monkeypatch.setattr(fetch_cache, "fetch_details", details)
+    with pytest.raises(fetch_cache.SourceChanged, match="Incomplete admrule list"):
+        fetch_cache.refresh(skip_quota_check=True)
+    assert search.call_count == 4
+    assert waits == [30, 90, 180]
+    details.assert_not_called()
