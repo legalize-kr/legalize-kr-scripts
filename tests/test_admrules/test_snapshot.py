@@ -145,6 +145,9 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     repo = tmp_path / "out"
     init_repo(repo)
     published = ["1"] if scenario == "future_effective" else ["1", "2"]
+    if scenario == "noncurrent_and_withdrawn":
+        cache.put_detail("3", detail("3", issue="20240301"))
+        published.append("3")
     assert import_from_cache(repo, serials=published, commit=True)["committed"] == len(published)
     path = next(repo.rglob("본문.md"))
     before = path.read_bytes()
@@ -152,9 +155,6 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     before_manifest = manifest.read_bytes()
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"])
     history = [source_row("2", 발령일자="20240201", 시행일자="20240201")]
-    if scenario == "noncurrent_and_withdrawn":
-        history.append(source_row("3", 발령일자="20240301", 현행연혁구분="연혁"))
-        cache.put_detail("3", detail("3", issue="20240301"))
     if scenario in {"outside_lookback", "withdrawn", "listed_repeal"}:
         history = []
     if scenario == "future_effective":
@@ -1027,3 +1027,51 @@ def test_weekend_rechecks_current_body_even_without_changed_metadata(tmp_path, m
     assert cache.get_detail("1") == corrected
     with pytest.raises(snapshot.RebuildRequired):
         snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())
+
+
+@pytest.mark.parametrize("full_check", [False, True])
+def test_recheck_unpublished_future_revision_before_import(tmp_path, monkeypatch, full_check):
+    from types import SimpleNamespace
+
+    from admrules import api_client, checkpoint, weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
+    monkeypatch.setattr(snapshot, "record_requests", lambda *a, **kw: None)
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("1", detail("1"))
+    cache.put_detail("2", detail("2", issue="20230101", status="N"))
+    import_from_cache(repo, commit=True)
+    base = weekend.git(repo, "rev-parse", "HEAD")
+    # nw=1 also includes future revisions classified as history.
+    rows = [source_row("1"), source_row("2", 현행연혁구분="연혁"),
+            source_row("3", 현행연혁구분="연혁", 발령일자="20241201", 시행일자="20990101")]
+    stale = detail("3", issue="20241201", effective="20990101", status="N")
+    cache.put_detail("3", stale)
+    fresh = stale.replace("본문 3".encode(), "정정된 본문".encode())
+    calls = []
+
+    def request(url, params):
+        serial = params["ID"]
+        calls.append(serial)
+        return SimpleNamespace(content={"1": detail("1"), "3": fresh}[serial])
+
+    monkeypatch.setattr(api_client, "_request", request)
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
+    if full_check:
+        monkeypatch.setattr(weekend, "is_weekend", lambda: True)
+        update._run_with_review(repo, tmp_path / "review", workers=1, days=14)
+        candidate = tmp_path / "review/candidate"
+        path = next(candidate.rglob("본문.md")).relative_to(candidate).as_posix()
+        assert "정정된 본문" in weekend.git(candidate, "show", f"HEAD^:{path}")
+    else:
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, commit=True, workers=1)
+    assert calls.count("3") == 1 and "2" not in calls
+    assert cache.get_detail("3") == fresh
+    assert snapshot.load_current_snapshot()["rules"] == {"123": "1"}
+    assert weekend.git(repo, "rev-parse", "HEAD") == base

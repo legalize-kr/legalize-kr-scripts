@@ -85,7 +85,11 @@ def run(
     current_serials = _current_serials(entries + current, limit)
     committed_serials = _committed_serials(repo) if commit else set()
     import_serials = [serial for serial in current_serials if serial not in committed_serials] if commit else current_serials
-    fetch_counter = fetch_details(entries + current, workers=workers, limit=limit, **({"refresh_current": True} if full_run else {}))
+    if full_run:
+        fetch_counter = fetch_details(entries + current, workers=workers, refresh_current=True,
+                                      unpublished=set(import_serials) if commit else None)
+    else:
+        fetch_counter = fetch_details(entries, workers=workers, limit=limit)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")

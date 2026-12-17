@@ -79,6 +79,18 @@ def test_verified_no_result_retries_without_caching_and_recovers(verified_no_res
     assert fetch_cache.checkpoint.get_processed_serials() == {serial}
 
 
+def test_failed_recheck_cannot_import_cached_unpublished_history(verified_no_result):
+    serial = "2100000287624"
+    stale = f"<AdmRulService><행정규칙일련번호>{serial}</행정규칙일련번호></AdmRulService>".encode()
+    fetch_cache.cache.put_detail(serial, stale)
+    rows = [{"행정규칙일련번호": serial, "현행연혁구분": "연혁"}]
+    with pytest.raises(fetch_cache.SourceChanged, match="Missing live details"):
+        fetch_cache.fetch_details(rows, workers=1, unpublished={serial})
+    assert verified_no_result.call_count == 1
+    assert fetch_cache.cache.get_detail(serial) == stale
+    assert fetch_cache.checkpoint.get_processed_serials() == set()
+
+
 def test_unverified_no_result_remains_an_error(verified_no_result):
     counter = Counter()
     fetch_cache._fetch_detail_task("2100000287625", counter)
@@ -281,6 +293,7 @@ def test_main_prunes_stale_cache_on_full_history_run(monkeypatch, tmp_path):
     monkeypatch.setattr(snapshot, "write_current_snapshot", selection)
     recovered = Mock()
     monkeypatch.setattr(fetch_cache, "recover_published_details", recovered)
+    monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: {"keep", "unlisted"})
     pruned = []
 
     monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check", "--published-repo", str(tmp_path)])
@@ -293,18 +306,18 @@ def test_main_prunes_stale_cache_on_full_history_run(monkeypatch, tmp_path):
     fetch_cache.main()
 
     assert selection.call_args.kwargs["repo"] == tmp_path
-    recovered.assert_called_once_with(tmp_path, [{"행정규칙일련번호": "keep"}] * 2)
+    recovered.assert_called_once_with({"unlisted"})
     assert pruned == [{"keep"}]
 
 
-def test_unreadable_published_history_stops_full_recovery(tmp_path):
+def test_unreadable_published_history_stops_full_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: [{"행정규칙일련번호": "1"}])
     with pytest.raises(ValueError, match="Expected a published"):
-        fetch_cache.recover_published_details(tmp_path, [])
+        fetch_cache.refresh(published_repo=tmp_path, skip_quota_check=True)
 
 
 def test_full_fetch_recovers_unlisted_published_xml_before_archiving(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: {"1", "2", "3", "4"})
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     fetch_cache.cache.put_detail("2", b"previously cached")
     calls = []
@@ -318,7 +331,7 @@ def test_full_fetch_recovers_unlisted_published_xml_before_archiving(tmp_path, m
 
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", fetch)
     rows = [{"행정규칙일련번호": "1"}]
-    fetch_cache.recover_published_details(tmp_path, rows)
+    fetch_cache.recover_published_details({"2", "3", "4"})
     assert calls == ["3", "4"]
     assert "Published admrule 4 has no source detail" in caplog.text
     assert set(fetch_cache.prune_stale_cache(rows)) == {"2", "3"}

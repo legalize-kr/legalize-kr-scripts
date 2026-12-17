@@ -102,10 +102,11 @@ def fetch_all_current(
     return entries
 
 
-def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool = False) -> None:
+def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool = False, *,
+                       refresh_history: bool = False) -> None:
     cached = cache.get_detail(serial_no)
-    refresh = False
-    if cached is not None:
+    refresh = refresh_history and cached is not None
+    if cached is not None and not refresh:
         if refresh_current:
             root = ElementTree.fromstring(cached)
             refresh = root.findtext(".//현행여부", "").strip().upper() == "N"
@@ -122,7 +123,7 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
         counter.inc("fetched")
     except Exception as e:
         entry = detail_failure_allowlist.accepted_entry(serial_no, e)
-        if entry is not None:
+        if entry is not None and not refresh:
             logger.warning(
                 "Known upstream admrule detail failure ID=%s: %s [%s]",
                 serial_no,
@@ -137,7 +138,8 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
         counter.inc("errors")
 
 
-def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *, refresh_current: bool = False) -> Counter:
+def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *,
+                  refresh_current: bool = False, unpublished: set[str] | None = None) -> Counter:
     serials = []
     seen = set()
     for entry in entries:
@@ -149,9 +151,13 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
         serials = serials[:limit]
 
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
+    # Future and backfilled issues may have corrected attachments before their
+    # first publication. They are outside the current snapshot's live checks.
+    new_history = (unpublished or set()) - current_serials
     counter = Counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials) for serial in serials]
+        futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials,
+                               refresh_history=serial in new_history) for serial in serials]
         for future in as_completed(futures):
             future.result()
     counts = counter.snapshot_all()
@@ -160,10 +166,9 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     return counter
 
 
-def recover_published_details(repo: Path, entries: list[dict]) -> None:
+def recover_published_details(unlisted: set[str]) -> None:
     """Recover previously published XML no longer listed by the source."""
-    listed = {row["행정규칙일련번호"] for row in entries}
-    for serial in sorted(committed_serials(repo) - listed - set(cache.list_cached_serials())):
+    for serial in sorted(unlisted - set(cache.list_cached_serials())):
         try:
             get_admrule_detail(serial, refresh=True)
         except NoResultError:
@@ -205,10 +210,13 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
     current = fetch_all_current(history=False) if full_run else []
     if full_run and (not entries or not current):
         raise RuntimeError("Empty full administrative rule list; cache remains unchanged")
+    listed = {row["행정규칙일련번호"] for row in entries + current}
+    published = committed_serials(published_repo) if full_run and published_repo is not None else None
+    unpublished = listed - published if published is not None else set()
     if verify_current and not skip_quota_check:
-        missing = {row["행정규칙일련번호"] for row in entries + current} - set(cache.list_cached_serials())
-        ensure_headroom(expected_requests=len(missing) + len(current), corpus="admrules")
-    counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run)
+        missing = listed - set(cache.list_cached_serials())
+        ensure_headroom(expected_requests=len(missing | unpublished) + len(current), corpus="admrules")
+    counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run, unpublished=unpublished)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     logger.info(
@@ -224,12 +232,12 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
     if full_run:
         from .snapshot import write_current_snapshot
 
-        if published_repo is not None:
-            recover_published_details(published_repo, entries + current)
+        if published is not None:
+            recover_published_details(published - listed)
         write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
                                verify_current=verify_current)
         prune_stale_cache(entries + current)
-    return {row["행정규칙일련번호"] for row in entries + current}
+    return listed
 
 
 if __name__ == "__main__":
