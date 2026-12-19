@@ -17,23 +17,26 @@ Scope:
 The default fetch omits `knd` and collects all rule types with `nw=2`.
 An explicit `--knd` restricts a probe to the requested types.
 The collector rejects incomplete pages, duplicate serials within a query, and changing totals.
-A full successful fetch moves withdrawn XML into `admrule/retired/` after it saves the current selection.
+A full successful fetch moves XML absent from both lists and the verified current selection into `admrule/retired/` after saving the selection.
 Python and Rust retain this XML in publication history. Active XML takes precedence for duplicate serials.
 The cache analyzer includes archived XML with the same precedence.
 Failed or partial fetches do not archive XML.
 Detail responses must contain the requested serial before they replace cached XML.
 
-Verified upstream detail failures use serial-specific exceptions in `data/known_detail_failures.yaml`.
+Existing exceptions for malformed XML and HTML responses are in `data/known_detail_failures.yaml`.
 Each exception matches a recorded error and has an expiration date.
 The collector counts these failures as `known_failures` and retries them on each fetch.
 An HTTP 200 HTML error page whose SHA-256 matches an unexpired entry for that serial ends the current request immediately. A later transient 404 can otherwise hide the verified response. Unrecognized pages and HTTP errors still follow the normal retry policy.
-It does not cache no-result XML or mark the serial as processed.
 Unknown serials, changed errors, and expired exceptions still stop a full fetch.
 An exception cannot bypass the required detail for a listed current rule.
 
-The exception for `2100000287624` expires on 2026-12-03.
-Its evidence is in `tests/fixtures/admrule_no_result_2100000287624.json` at the repository root.
-The no-result response does not establish legal repeal.
+The collector handles an explicit no-match XML response independently of the exception list.
+It waits and requests the same serial again. A valid second response follows the normal validation and cache path.
+Two explicit no-matches never replace XML or mark a serial as processed.
+If either inventory still lists the revision, the collector reads both lists again and forces a live check of any disputed serial still present.
+It waits 30 seconds before restarting and allows one further restart after 90 seconds for a different missing revision.
+Repeated disagreement for the same serial stops collection before replacing the snapshot or archiving XML.
+Transport errors, malformed responses, and unexpected serials cannot confirm withdrawal.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
 The rule identity is `행정규칙ID`, falling back to `행정규칙일련번호` only when
@@ -54,7 +57,8 @@ The pipeline rechecks absent candidates whose latest cached detail says `Y`.
 It retains a candidate if the live detail still says `Y` and records this discrepancy in `supplemental`.
 Daily updates recheck these retained rules even outside the publication window.
 If the current list omits a rule, the pipeline probes its live detail.
-An explicit no-result response adds `live_detail_no_result` to `excluded`.
+Only repeated explicit no-matches for an unlisted candidate can add `live_detail_no_result` to `excluded`.
+Daily updates check the unfiltered history before accepting such exclusions outside the publication window.
 It preserves cached XML and publication history and retries the excluded detail on later runs.
 This exclusion does not establish legal repeal.
 A no-result response for a listed current rule still stops the update.
@@ -110,6 +114,7 @@ On Saturday and Sunday in Asia/Seoul the job starts with that check to detect la
 The full check reads both lists, fetches missing historical XML and verifies every selected detail against the live service even if the published document, list metadata and cached XML still agree. This catches changes to the body or attachments under an existing serial.
 It checks the request budget for uncached details and current rows after pagination. Current status disagreements reflect the refreshed detail.
 The administrative rule and cache refresh workflows use the same daily ledger and 300,000-request budget. Both reserve 30% headroom. This is an operational limit, not a published service quota.
+Each live detail request counts once per HTTP attempt, including retries and no-match confirmations. Cache hits do not consume this budget.
 The job retries incremental publication against the verified inventory. If the comparison still fails, it builds a separate candidate immediately and reports the differences from that second comparison. A failed source check stops the job before candidate creation.
 The cache and publication jobs share a full checkout. Before cloning, the builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.

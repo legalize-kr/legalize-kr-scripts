@@ -29,11 +29,21 @@ def retry_source_change(operation):
     def run(*args, **kwargs):
         list_delays = iter((30, 90, 180))
         detail_delays = iter((0,))
+        missing_delays = iter((30, 90))
         while True:
             try:
                 return operation(*args, **kwargs)
             except SourceChanged as exc:
-                delay = next(list_delays if isinstance(exc, _ListChanged) else detail_delays, None)
+                if isinstance(exc, NoResultError):
+                    # A new list can move a failed revision between current and
+                    # history. A cache hit must not clear a failed live probe.
+                    previous = kwargs.get("_recheck", set())
+                    if exc.serials & previous:
+                        raise
+                    kwargs["_recheck"] = previous | exc.serials
+                    delay = next(missing_delays, None)
+                else:
+                    delay = next(list_delays if isinstance(exc, _ListChanged) else detail_delays, None)
                 if delay is None:
                     raise
                 logger.warning("Source changed during collection (%s). Restarting from page one in %ss.", exc, delay)
@@ -116,9 +126,9 @@ def fetch_all_current(
 
 
 def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool = False, *,
-                       refresh_history: bool = False) -> None:
+                       force_refresh: bool = False) -> str | None:
     cached = cache.get_detail(serial_no)
-    refresh = refresh_history and cached is not None
+    refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
         if refresh_current:
             root = ElementTree.fromstring(cached)
@@ -131,9 +141,11 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
             get_admrule_detail(serial_no, refresh=True)
         else:
             get_admrule_detail(serial_no)
-        record_requests(1, corpus="admrules")
         checkpoint.mark_detail_processed(serial_no)
         counter.inc("fetched")
+    except NoResultError:
+        counter.inc("errors")
+        return serial_no
     except Exception as e:
         entry = detail_failure_allowlist.accepted_entry(serial_no, e)
         if entry is not None and not refresh:
@@ -145,14 +157,13 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
             )
             counter.inc("known_failures")
             return
-        if isinstance(e, NoResultError):
-            counter.inc("no_results")
         logger.exception("Failed admrule detail ID=%s", serial_no)
         counter.inc("errors")
 
 
 def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *,
-                  refresh_current: bool = False, unpublished: set[str] | None = None) -> Counter:
+                  refresh_current: bool = False, unpublished: set[str] | None = None,
+                  recheck: set[str] | None = None) -> Counter:
     serials = []
     seen = set()
     for entry in entries:
@@ -166,16 +177,14 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
     # Future and backfilled issues may have corrected attachments before their
     # first publication. They are outside the current snapshot's live checks.
-    new_history = (unpublished or set()) - current_serials
+    forced = ((unpublished or set()) - current_serials) | (recheck or set())
     counter = Counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials,
-                               refresh_history=serial in new_history) for serial in serials]
-        for future in as_completed(futures):
-            future.result()
-    counts = counter.snapshot_all()
-    if counts["errors"] and counts["errors"] == counts.get("no_results"):
-        raise SourceChanged(f"Missing live details for {counts['errors']} listed revisions")
+                               force_refresh=serial in forced) for serial in serials]
+        missing = {serial for future in as_completed(futures) if (serial := future.result())}
+    if missing and len(missing) == counter.snapshot_all()["errors"]:
+        raise NoResultError(f"Missing live details for {len(missing)} listed revisions: {sorted(missing)[:10]}", missing)
     return counter
 
 
@@ -186,12 +195,9 @@ def recover_published_details(unlisted: set[str]) -> None:
             get_admrule_detail(serial, refresh=True)
         except NoResultError:
             logger.warning("Published admrule %s has no source detail; retain the previous Git history", serial)
-        finally:
-            record_requests(1, corpus="admrules")
 
 
-def prune_stale_cache(entries: list[dict]) -> list[str]:
-    serials = {str(entry.get("행정규칙일련번호", "")) for entry in entries if entry.get("행정규칙일련번호")}
+def prune_stale_cache(serials: set[str]) -> list[str]:
     removed = cache.prune_details(serials)
     if removed:
         logger.info("archived withdrawn admrule detail cache files: count=%s", len(removed))
@@ -215,7 +221,8 @@ def main() -> None:
 @retry_source_change
 def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WORKERS,
             knd: list[str] | None = None, org: str = "", limit: int | None = None,
-            skip_quota_check: bool = False, verify_current: bool = False) -> set[str]:
+            skip_quota_check: bool = False, verify_current: bool = False,
+            _recheck: set[str] | None = None) -> set[str]:
     if not skip_quota_check:
         ensure_headroom(expected_requests=1 if verify_current else limit or 60000, corpus="admrules")
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit)
@@ -228,8 +235,10 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
     unpublished = listed - published if published is not None else set()
     if verify_current and not skip_quota_check:
         missing = listed - set(cache.list_cached_serials())
-        ensure_headroom(expected_requests=len(missing | unpublished) + len(current), corpus="admrules")
-    counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run, unpublished=unpublished)
+        required = missing | unpublished | (listed & (_recheck or set()))
+        ensure_headroom(expected_requests=len(required) + len(current), corpus="admrules")
+    counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
+                            unpublished=unpublished, recheck=_recheck)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     logger.info(
@@ -247,9 +256,12 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
 
         if published is not None:
             recover_published_details(published - listed)
-        write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
-                               verify_current=verify_current)
-        prune_stale_cache(entries + current)
+        selection = write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
+                                           verify_current=verify_current)
+        active = listed | set(selection["rules"].values())
+        if withdrawn := (_recheck or set()) - active:
+            logger.warning("Missing details now absent from both admrule lists: %s. Preserving history.", sorted(withdrawn))
+        prune_stale_cache(active)
     return listed
 
 

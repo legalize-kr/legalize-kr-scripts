@@ -143,3 +143,25 @@ def test_no_result_response_preserves_cached_revision(tmp_path, monkeypatch, fix
         api_client.get_admrule_detail("123", refresh=True)
 
     assert api_client.cache.get_detail("123") == previous
+
+
+def test_unexpected_response_cannot_confirm_a_missing_detail(monkeypatch, tmp_path):
+    import pytest
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(api_client.cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+    original = b"<AdmRulService><ID>1</ID></AdmRulService>"
+    api_client.cache.put_detail("1", original)
+    for status, body in [(206, missing), (200, "<Law><msg>일치하는 행정규칙이 없습니다.</msg></Law>".encode()),
+                         (200, "<Law>일치하는 행정규칙이 없습니다. 시스템 오류</Law>".encode())]:
+        response = Response(body)
+        response.status_code = status
+        request = Mock(side_effect=[Response(missing), response])
+        monkeypatch.setattr(api_client, "_request", request)
+        with pytest.raises(RuntimeError) as exc:
+            api_client.get_admrule_detail("1", refresh=True)
+        assert not isinstance(exc.value, api_client.NoResultError)
+        assert request.call_count == 2
+        assert api_client.cache.get_detail("1") == original

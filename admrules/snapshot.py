@@ -4,14 +4,13 @@ import json
 import logging
 import os
 import subprocess
-from collections.abc import Set
+from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from core.atomic_io import atomic_write_text
-from core.quota_budget import record_requests
 
 from . import cache
 from .api_client import SourceChanged
@@ -22,7 +21,8 @@ logger = logging.getLogger(__name__)
 
 
 def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *,
-                           repo: Path | None = None, workers: int = 1, verify_current: bool = False) -> dict:
+                           repo: Path | None = None, workers: int = 1, verify_current: bool = False,
+                           read_full_history: Callable[[], list[dict]] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import _current_documents, metadata_from_raw
@@ -181,10 +181,23 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             supplemental.append({"id": identity, "serial": serial, "reason": "live_detail_current_but_absent_from_current_list"})
         else:
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_non_current"})
+    # A daily date window cannot establish that an older issue has disappeared.
+    missing = {item["serial"] for item in excluded if item["reason"] == "live_detail_no_result"}
+    if missing:
+        listed = {row["행정규칙일련번호"] for row in entries}
+        listed.update(row["행정규칙일련번호"] for row in history_entries or [])
+        if read_full_history and missing.isdisjoint(listed):
+            history = read_full_history()
+            if not history:
+                raise SourceChanged("Empty admrule history during withdrawal check")
+            listed.update(row["행정규칙일련번호"] for row in history)
+        if disputed := missing & listed:
+            raise NoResultError(f"Missing live details still listed: {sorted(disputed)}", disputed)
     required = set(previous.get("required_body_ids", [])) & rules.keys() if previous else set()
     refreshed = 0
     if repo is not None:
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, later.keys(), changed_metadata, verify_current)
+        checked = later.keys() | {entry["id"] for entry in supplemental}
+        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata, verify_current)
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
         if metadata.get("현행여부") == "N":
@@ -279,10 +292,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
         if identity in required and not has_current_content(raw):
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
 
-    # Reserve the batch once. Per-worker writes would race on the shared ledger.
     if changed:
-        if verify_current:
-            record_requests(len(changed), corpus="admrules")
         logger.info("Rechecking %s selected administrative rules against live details", len(changed))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for index, _ in enumerate(pool.map(refresh, changed), 1):

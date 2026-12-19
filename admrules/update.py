@@ -76,6 +76,7 @@ def run(
     knd: list[str] | None = None,
     org: str = "",
     days: int = 14,
+    _recheck: set[str] | None = None,
 ) -> dict[str, int]:
     date_range = _date_range(days)
     logger.info("searching administrative rules in date range %s", date_range)
@@ -86,7 +87,7 @@ def run(
     committed_serials = _committed_serials(repo) if commit else set()
     import_serials = [serial for serial in current_serials if serial not in committed_serials] if commit else current_serials
     if full_run:
-        fetch_counter = fetch_details(entries + current, workers=workers, refresh_current=True,
+        fetch_counter = fetch_details(entries + current, workers=workers, refresh_current=True, recheck=_recheck,
                                       unpublished=set(import_serials) if commit else None)
     else:
         fetch_counter = fetch_details(entries, workers=workers, limit=limit)
@@ -94,7 +95,8 @@ def run(
     if full_run and fetch_errors:
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     if full_run:
-        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers)
+        selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
+                                           read_full_history=fetch_all_current)
     if full_run and commit:
         import_stats = _publish_incremental(repo, import_serials, selection)
     else:

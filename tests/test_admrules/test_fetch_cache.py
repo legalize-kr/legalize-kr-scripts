@@ -3,7 +3,6 @@
 import hashlib
 import json
 import sys
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -40,13 +39,8 @@ def test_weekend_update_uses_the_shared_cache_budget(tmp_path):
 def verified_no_result(tmp_path, monkeypatch, fixtures_dir):
     from admrules import api_client
 
-    class ProbeDate(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 11, 3)
-
-    monkeypatch.setattr(detail_failure_allowlist, "date", ProbeDate)
-    detail_failure_allowlist.load_allowlist.cache_clear()
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
     monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
@@ -55,25 +49,25 @@ def verified_no_result(tmp_path, monkeypatch, fixtures_dir):
     assert hashlib.sha256(raw).hexdigest() == evidence["detail"]["sha256"]
     request = Mock(return_value=SimpleNamespace(content=raw))
     monkeypatch.setattr(api_client, "_request", request)
-    yield request
-    detail_failure_allowlist.load_allowlist.cache_clear()
+    return request
 
 
 def test_verified_no_result_retries_without_caching_and_recovers(verified_no_result):
     serial = "2100000287624"
     counter = Counter()
-    fetch_cache._fetch_detail_task(serial, counter)
-    fetch_cache._fetch_detail_task(serial, counter)
+    assert fetch_cache._fetch_detail_task(serial, counter) == serial
 
-    assert counter.snapshot_all() == {"cached": 0, "fetched": 0, "errors": 0, "known_failures": 2}
+    assert counter.snapshot_all() == {"cached": 0, "fetched": 0, "errors": 1}
     assert verified_no_result.call_count == 2
     assert fetch_cache.cache.get_detail(serial) is None
     assert fetch_cache.checkpoint.get_processed_serials() == set()
 
     recovered = f"<AdmRulService><행정규칙일련번호>{serial}</행정규칙일련번호></AdmRulService>".encode()
-    verified_no_result.return_value = SimpleNamespace(content=recovered)
+    verified_no_result.side_effect = [verified_no_result.return_value, SimpleNamespace(content=recovered)]
+    counter = Counter()
     fetch_cache._fetch_detail_task(serial, counter)
 
+    assert verified_no_result.call_count == 4
     assert counter.snapshot() == (0, 1, 0)
     assert fetch_cache.cache.get_detail(serial) == recovered
     assert fetch_cache.checkpoint.get_processed_serials() == {serial}
@@ -86,7 +80,7 @@ def test_failed_recheck_cannot_import_cached_unpublished_history(verified_no_res
     rows = [{"행정규칙일련번호": serial, "현행연혁구분": "연혁"}]
     with pytest.raises(fetch_cache.SourceChanged, match="Missing live details"):
         fetch_cache.fetch_details(rows, workers=1, unpublished={serial})
-    assert verified_no_result.call_count == 1
+    assert verified_no_result.call_count == 2
     assert fetch_cache.cache.get_detail(serial) == stale
     assert fetch_cache.checkpoint.get_processed_serials() == set()
 
@@ -97,6 +91,26 @@ def test_unverified_no_result_remains_an_error(verified_no_result):
 
     assert counter.snapshot() == (0, 0, 1)
     assert fetch_cache.checkpoint.get_processed_serials() == set()
+
+
+def test_relisted_revision_cannot_pass_the_retry_with_cached_current_xml(verified_no_result, tmp_path, monkeypatch):
+    from admrules import snapshot
+
+    serial = "42"
+    cached = "<AdmRulService><행정규칙일련번호>42</행정규칙일련번호><현행여부>Y</현행여부></AdmRulService>".encode()
+    fetch_cache.cache.put_detail(serial, cached)
+    history = {"행정규칙일련번호": serial, "행정규칙ID": "2", "현행연혁구분": "연혁"}
+    current = {**history, "현행연혁구분": "현행"}
+    inventories = iter([[history], [history], [current], [current]])
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kwargs: next(inventories))
+    monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: set())
+    monkeypatch.setattr(snapshot, "write_current_snapshot", Mock(side_effect=AssertionError("unverified serial")))
+    with pytest.raises(fetch_cache.NoResultError) as error:
+        fetch_cache.refresh(published_repo=tmp_path / "repo", workers=1, skip_quota_check=True)
+    assert error.value.serials == {serial}
+    assert verified_no_result.call_count == 4
+    assert fetch_cache.cache.get_detail(serial) == cached
+    assert not (fetch_cache.cache.CACHE_DIR / "current_snapshot.json").exists()
 
 
 @pytest.mark.parametrize("case", ["verified", "changed", "expired", "other_serial", "http_error"])
@@ -111,7 +125,8 @@ def test_detail_retries_respect_only_verified_html(tmp_path, monkeypatch, case):
     monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {"1": entry})
     monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    attempts = []
+    monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: attempts.append(count))
     monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
     monkeypatch.setattr(api_client, "LAW_API_KEY", "test")
     monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
@@ -132,12 +147,36 @@ def test_detail_retries_respect_only_verified_html(tmp_path, monkeypatch, case):
     else:
         assert len(responses_lib.calls) == 2
         assert counter.snapshot()[2] == 1
+    assert sum(attempts) == len(responses_lib.calls)
     responses_lib.reset()
     recovered = f"<AdmRulService><ID>{serial}</ID></AdmRulService>".encode()
     responses_lib.add(responses_lib.GET, url, body=recovered)
     fetch_cache._fetch_detail_task(serial, counter)
     assert fetch_cache.cache.get_detail(serial) == recovered
     assert fetch_cache.checkpoint.get_processed_serials() == {serial}
+
+
+def test_parallel_detail_budget_counts_confirmations_and_failures_once(tmp_path, monkeypatch):
+    from admrules import api_client
+
+    ledger = tmp_path / "quota.json"
+    monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: quota_budget.record_requests(count, path=ledger, **kw))
+    monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
+    fetch_cache.cache.put_detail("0", b"cached")
+
+    def request(url, params, timeout):
+        serial = params["ID"]
+        body = ("<Law>일치하는 행정규칙이 없습니다.</Law>" if serial == "1"
+                else f"<AdmRulService><ID>{serial}</ID></AdmRulService>")
+        return SimpleNamespace(content=body.encode(), status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(api_client.requests, "get", request)
+    with pytest.raises(api_client.NoResultError):
+        fetch_cache.fetch_details([{"행정규칙일련번호": str(i)} for i in range(20)], workers=5)
+    assert quota_budget.used_today(path=ledger) == 18 + 2
 
 
 @pytest.mark.parametrize("listed_current", [False, True])
@@ -168,18 +207,12 @@ def test_verified_no_result_preserves_current_selection(verified_no_result, tmp_
     prune = Mock(wraps=fetch_cache.prune_stale_cache)
     monkeypatch.setattr(fetch_cache, "prune_stale_cache", prune)
 
-    if listed_current:
-        with pytest.raises(RuntimeError, match="Missing current admrule detail"):
-            run()
-        assert path.read_bytes() == before
-        prune.assert_not_called()
-    else:
-        stats = run()
-        if entrypoint == "update":
-            assert stats["fetch_errors"] == stats["errors"] == 0
-            assert stats["skipped"] == 1
-        assert snapshot.load_current_snapshot()["rules"] == {"1": "1"}
-        assert prune.call_count == (1 if entrypoint == "fetch" else 0)
+    with pytest.raises(fetch_cache.NoResultError, match="Missing live details"):
+        run()
+    assert verified_no_result.call_count == 4
+    assert path.read_bytes() == before
+    prune.assert_not_called()
+    assert not (tmp_path / "output").exists()
     assert fetch_cache.cache.get_detail("1") == raw
     assert fetch_cache.cache.get_detail("2100000287624") is None
 
@@ -289,7 +322,7 @@ def test_fetch_detail_task_skips_allowlisted_upstream_failure(tmp_path, monkeypa
 def test_main_prunes_stale_cache_on_full_history_run(monkeypatch, tmp_path):
     from admrules import snapshot
 
-    selection = Mock()
+    selection = Mock(return_value={"rules": {"1": "live"}})
     monkeypatch.setattr(snapshot, "write_current_snapshot", selection)
     recovered = Mock()
     monkeypatch.setattr(fetch_cache, "recover_published_details", recovered)
@@ -307,7 +340,7 @@ def test_main_prunes_stale_cache_on_full_history_run(monkeypatch, tmp_path):
 
     assert selection.call_args.kwargs["repo"] == tmp_path
     recovered.assert_called_once_with({"unlisted"})
-    assert pruned == [{"keep"}]
+    assert pruned == [{"keep", "live"}]
 
 
 def test_unreadable_published_history_stops_full_recovery(tmp_path, monkeypatch):
@@ -330,11 +363,10 @@ def test_full_fetch_recovers_unlisted_published_xml_before_archiving(tmp_path, m
         fetch_cache.cache.put_detail(serial, b"recovered")
 
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", fetch)
-    rows = [{"행정규칙일련번호": "1"}]
     fetch_cache.recover_published_details({"2", "3", "4"})
     assert calls == ["3", "4"]
     assert "Published admrule 4 has no source detail" in caplog.text
-    assert set(fetch_cache.prune_stale_cache(rows)) == {"2", "3"}
+    assert set(fetch_cache.prune_stale_cache({"1"})) == {"2", "3"}
     assert (tmp_path / "retired/3.xml").read_bytes() == b"recovered"
 
 

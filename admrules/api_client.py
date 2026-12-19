@@ -1,11 +1,14 @@
 """Thin wrapper around law.go.kr OpenAPI for administrative rules."""
 
 import logging
+from threading import Lock
+from time import sleep
 from xml.etree import ElementTree
 
 import requests
 
 from core.http import make_request
+from core.quota_budget import record_requests
 from core.throttle import Throttle
 
 from . import cache, detail_failure_allowlist
@@ -20,6 +23,14 @@ from .config import (
 logger = logging.getLogger(__name__)
 
 _throttle = Throttle(REQUEST_DELAY_SECONDS)
+_quota_lock = Lock()
+
+
+def _record_detail_attempt() -> None:
+    # The shared ledger performs a read-modify-write. Serialize workers even
+    # when a retry fails before it can produce a cache entry.
+    with _quota_lock:
+        record_requests(1, corpus="admrules")
 
 
 class SourceChanged(RuntimeError):
@@ -28,6 +39,10 @@ class SourceChanged(RuntimeError):
 
 class NoResultError(SourceChanged):
     """Raised when the detail endpoint explicitly reports no matching rule."""
+
+    def __init__(self, message: str = "", serials: set[str] | None = None):
+        super().__init__(message)
+        self.serials = serials or set()
 
 
 def _request(url: str, params: dict) -> requests.Response:
@@ -44,6 +59,7 @@ def _request(url: str, params: dict) -> requests.Response:
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
         non_retry_error=known_detail_page,
+        on_attempt=_record_detail_attempt if url.endswith("/lawService.do") else None,
     )
 
 
@@ -54,8 +70,12 @@ def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
 
 
 def _require_admrule_detail_root(root: ElementTree.Element, serial_no: str) -> None:
-    if root.tag == "Law" and "일치하는 행정규칙이 없습니다" in "".join(root.itertext()):
-        raise NoResultError(f"no admrule detail for ID={serial_no}")
+    if root.tag == "Law" and len(root) == 0 and " ".join((root.text or "").split()) in {
+        "일치하는 행정규칙이 없습니다",
+        "일치하는 행정규칙이 없습니다.",
+        "일치하는 행정규칙이 없습니다. 행정규칙명을 확인하여 주십시오.",
+    }:
+        raise NoResultError(f"no admrule detail for ID={serial_no}", {serial_no})
     if root.tag != "AdmRulService":
         raise RuntimeError(f"unexpected admrule detail root tag for ID={serial_no}: {root.tag}")
 
@@ -132,6 +152,19 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
         logger.debug("Cache hit: admrule detail serial_no=%s", serial_no)
         return cached
 
+    try:
+        raw = _live_detail(serial_no)
+    except NoResultError:
+        # Even an explicit no-match can be transient during a source update.
+        logger.warning("Rechecking empty admrule detail for ID=%s", serial_no)
+        sleep(BACKOFF_BASE_SECONDS)
+        raw = _live_detail(serial_no)
+        logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
+    cache.put_detail(serial_no, raw)
+    return raw
+
+
+def _live_detail(serial_no: str) -> bytes:
     resp = _request(f"{LAW_API_BASE}/lawService.do", {
         "target": "admrul",
         "ID": serial_no,
@@ -140,11 +173,12 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
     raw = resp.content
     root = ElementTree.fromstring(raw)
     _require_no_api_error(root, f"admrul detail ID={serial_no}")
+    if getattr(resp, "status_code", 200) != 200:
+        raise RuntimeError(f"Unexpected HTTP status for admrule detail ID={serial_no}: {resp.status_code}")
     _require_admrule_detail_root(root, serial_no)
     returned_serial = root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")
     if returned_serial != serial_no:
         raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={returned_serial}")
-    cache.put_detail(serial_no, raw)
     return raw
 
 
